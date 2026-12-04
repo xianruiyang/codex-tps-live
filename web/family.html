@@ -36,7 +36,7 @@ const $=id=>document.getElementById(id),params=new URLSearchParams(location.sear
 const fmt=n=>nf.format(n||0);
 function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=text;return n;}
 function creditText(c){const priced=c.priced_responses||0,unpriced=c.unpriced_responses||0;if(!priced&&!unpriced)return cf.format(0);if(c.value==null||!priced)return '未知';return (unpriced?'≥':'≈')+cf.format(c.value)+(unpriced?'（部分）':'');}
-function creditCoverage(c){return '计价 '+fmt(c.priced_responses)+' / '+fmt((c.priced_responses||0)+(c.unpriced_responses||0))+' 响应'+(c.unpriced_responses?' · 未计价 '+fmt(c.unpriced_responses):'')+(c.long_context_responses?' · 长上下文 '+fmt(c.long_context_responses):'');}
+function creditCoverage(c){return '计价 '+fmt(c.priced_responses)+' / '+fmt((c.priced_responses||0)+(c.unpriced_responses||0))+' 响应'+(c.unpriced_responses?' · 未计价 '+fmt(c.unpriced_responses):'')+(c.ultrafast_estimate==null?'':' · 按超快估算 ≈'+cf.format(c.ultrafast_estimate)+' 积分（'+fmt(c.ultrafast_estimated_responses)+' 次档位未上报）')+(c.long_context_responses?' · 长上下文 '+fmt(c.long_context_responses):'');}
 function agentName(s){return (s.agent_path||'').replace(/\/+$/,'').split('/').pop()||s.agent_nickname||'';}
 const stored=(key,fallback)=>{try{return localStorage.getItem(key)||fallback;}catch{return fallback;}};
 const basis=params.get('basis')||stored('codex-tps-live-credit-basis','included'),context=params.get('context')||stored('codex-tps-live-credit-context','standard'),windowValue=Number(params.get('turns')||stored('codex-tps-live-window','10'));

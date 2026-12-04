@@ -40,14 +40,19 @@ type liveQuotaRecord struct {
 }
 
 type liveQuotaUsage struct {
-	Model       string     `json:"model"`
-	Effort      string     `json:"effort,omitempty"`
-	ServiceTier string     `json:"service_tier"`
-	Tokens      liveTokens `json:"tokens"`
+	Model             string     `json:"model"`
+	Effort            string     `json:"effort,omitempty"`
+	ServiceTier       string     `json:"service_tier"`
+	ServiceTierSource string     `json:"service_tier_source,omitempty"`
+	Tokens            liveTokens `json:"tokens"`
 }
 
 func quotaUsageFrom(r *liveResponse) *liveQuotaUsage {
-	return &liveQuotaUsage{Model: r.Model, Effort: r.Effort, ServiceTier: r.ServiceTier, Tokens: r.Tokens}
+	u := &liveQuotaUsage{Model: r.Model, Effort: r.Effort, ServiceTier: r.ServiceTier, Tokens: r.Tokens}
+	if r.ServiceTier == "ultrafast" {
+		u.ServiceTierSource = r.ServiceTierSource
+	}
+	return u
 }
 
 type liveQuotaHistory struct {
@@ -61,10 +66,12 @@ type liveQuotaHistory struct {
 	dirty         map[string]liveQuotaRecord
 	flushedAt     time.Time
 	waitingTier   map[string]liveQuotaTierWait
+	tierFallbacks []liveTierFallback
+	tierRuleError string
 }
 
 type liveQuotaTierWait struct {
-	parent string
+	thread string
 	at     time.Time
 }
 
@@ -155,6 +162,10 @@ func openLiveQuotaHistory(home, dataDir, profile string) *liveQuotaHistory {
 	}
 	key := sha256.Sum256([]byte(keyHome + "\x00" + profile))
 	h.path = filepath.Join(abs, "quota-"+hex.EncodeToString(key[:8])+".jsonl")
+	h.tierFallbacks, err = readLiveTierFallbacks(strings.TrimSuffix(h.path, ".jsonl") + ".tier-fallbacks.json")
+	if err != nil {
+		h.tierRuleError = "无法读取本地速度回退规则: " + err.Error()
+	}
 	f, err := os.OpenFile(h.path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		h.errorText = "无法读取额度历史，暂存内存: " + err.Error()
@@ -220,6 +231,7 @@ func (h *liveQuotaHistory) put(record liveQuotaRecord) {
 			record.Usage = old.Usage
 		} else if old.Usage != nil && record.Usage.ServiceTier == "" && old.Usage.ServiceTier != "" {
 			record.Usage.ServiceTier = old.Usage.ServiceTier
+			record.Usage.ServiceTierSource = old.Usage.ServiceTierSource
 		}
 		if record.Usage != nil && old.Usage != nil && record.Usage.Model == "" {
 			record.Usage.Model = old.Usage.Model
@@ -318,14 +330,14 @@ func (m *liveMonitor) collectQuota(files []*liveFile) {
 				for _, record := range f.session.quotaPending {
 					record.ID = m.quota.existingRecordID(record)
 					if record.response != nil {
-						fillResponseServiceTier(f.session, record.response, sessions)
+						fillRequestedServiceTier(f.session, record.response, sessions)
 						record.Usage = quotaUsageFrom(record.response)
 						if record.Usage.ServiceTier == "" && record.response.ServiceTierSource == "" && f.session.ParentID != "" {
 							at := record.response.StartedAt
 							if turn := f.session.turnsByID[record.response.TurnID]; turn != nil {
 								at = turn.StartedAt
 							}
-							m.quota.waitingTier[record.ID] = liveQuotaTierWait{parent: f.session.ParentID, at: at}
+							m.quota.waitingTier[record.ID] = liveQuotaTierWait{thread: f.session.ID, at: at}
 						} else {
 							delete(m.quota.waitingTier, record.ID)
 						}
@@ -340,14 +352,31 @@ func (m *liveMonitor) collectQuota(files []*liveFile) {
 		// Parent histories may finish after the child. Retry only unresolved inheritance;
 		// never replace an explicitly logged service tier with the parent's current setting.
 		for id, pending := range m.quota.waitingTier {
-			tier, source := inheritedServiceTier(&liveSession{ParentID: pending.parent}, sessions, pending.at, false)
-			if tier == "" || source == "" {
+			child := sessions[pending.thread]
+			if child == nil {
+				delete(m.quota.waitingTier, id)
+				continue
+			}
+			root := liveTierRoot(child.session, sessions)
+			if root == nil {
+				continue
+			}
+			tier, known := root.session.serviceTierAt(pending.at)
+			if !known {
+				if !root.hasEarlier && root.offset >= root.size {
+					delete(m.quota.waitingTier, id)
+				}
 				continue
 			}
 			record := m.quota.records[id]
-			if record.Usage != nil {
+			if record.Usage != nil && record.Usage.ServiceTierSource != "logged" {
 				copy := *record.Usage
 				copy.ServiceTier = tier
+				if tier == "ultrafast" {
+					copy.ServiceTierSource = "inherited"
+				} else {
+					copy.ServiceTierSource = ""
+				}
 				record.Usage = &copy
 				m.quota.put(record)
 			}

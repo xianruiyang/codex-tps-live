@@ -59,8 +59,30 @@ const requestedSession=new URLSearchParams(location.search).get('id');if(request
 $('creditBasis').value=state.basis;$('creditContext').value=state.context;
 const creditFormat=new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
 function creditText(c){if(!c)return '未知';const priced=c.priced_responses||0,unpriced=c.unpriced_responses||0;if(!priced&&!unpriced)return creditFormat.format(0);if(c.value==null||!priced)return '未知';return (unpriced?'≥':'≈')+creditFormat.format(c.value)+(unpriced?'（部分）':'');}
-function creditCoverage(c){if(!c)return '等待计价记录';return '计价 '+fmt(c.priced_responses)+' / '+fmt((c.priced_responses||0)+(c.unpriced_responses||0))+' 响应'+(c.unpriced_responses?' · 未计价 '+fmt(c.unpriced_responses):'')+(c.long_context_responses?' · 长上下文 '+fmt(c.long_context_responses):'');}
-function creditInline(c,scope='',compact=false){const n=el('span',compact?'credit-inline row-credit':'small credit-inline',(scope?scope+' · ':'')+(compact?creditText(c)+' 积分':'预计积分 '+creditText(c)+' · '+creditCoverage(c)));n.title='预计积分 '+creditText(c)+' · '+creditCoverage(c);return n;}
+function ultrafastEstimate(c){
+ return c?.ultrafast_estimate==null?'':'按超快估算 ≈'+creditFormat.format(c.ultrafast_estimate)+' 积分';
+}
+function creditCoverage(c){
+ if(!c)return '等待计价记录';
+ const alternate=ultrafastEstimate(c);
+ return '计价 '+fmt(c.priced_responses)+' / '+fmt((c.priced_responses||0)+(c.unpriced_responses||0))+' 响应'
+   +(c.unpriced_responses?' · 未计价 '+fmt(c.unpriced_responses):'')
+   +(alternate?' · '+alternate+'（'+fmt(c.ultrafast_estimated_responses)+' 次档位未上报）':'')
+   +(c.no_ultrafast_rate_responses?' · 超快费率未公布 '+fmt(c.no_ultrafast_rate_responses)+' 次':'')
+   +(c.long_context_responses?' · 长上下文 '+fmt(c.long_context_responses):'');
+}
+function creditInline(c,scope='',compact=false){
+ const detail='预计积分 '+creditText(c)+' · '+creditCoverage(c);
+ const alternate=ultrafastEstimate(c);
+ let text=detail;
+ if(compact){
+  text=c?.value==null&&alternate?alternate:creditText(c)+' 积分'+(alternate?' · '+alternate:'');
+  if(c?.value==null&&!alternate&&c?.no_ultrafast_rate_responses)text='超快费率未公布';
+ }
+ const n=el('span',compact?'credit-inline row-credit':'small credit-inline',(scope?scope+' · ':'')+text);
+ n.title=detail;
+ return n;
+}
 function showCreditRule(rules){if(rules)state.creditRules=rules;const r=state.creditRules;$('creditRuleNote').textContent='近 '+state.window+' 轮 · 父子分别计价 · '+(state.basis==='credits'?'购买积分':'订阅内含额度')+(state.context==='api_assumption'?' · API 长上下文假设，Codex 未确认':' · 标准上下文')+(r?.as_of?' · 规则 '+r.as_of:'');}
 function changeCreditRule(){state.basis=$('creditBasis').value;state.context=$('creditContext').value;state.ruleVersion++;state.responses.clear();state.responseKeys.clear();state.detail=null;state.creditRules=null;try{localStorage.setItem('codex-tps-live-credit-basis',state.basis);localStorage.setItem('codex-tps-live-credit-context',state.context);}catch{}const url=new URL(location.href);url.searchParams.set('basis',state.basis);url.searchParams.set('context',state.context);history.replaceState(null,'',url);for(const n of document.querySelectorAll('.credit-inline'))n.textContent='正在重新计价…';$('sessionCredits').textContent='—';$('sessionCreditCoverage').textContent='正在按所选规则重新计价';showCreditRule();if(state.busy)state.creditReload=true;else refresh(true);}
 $('creditBasis').onchange=changeCreditRule;$('creditContext').onchange=changeCreditRule;
@@ -68,8 +90,8 @@ $('turnWindow').value=state.window;showCreditRule();
 const age=t=>{const seconds=Math.max(0,Math.floor((Date.now()-Date.parse(t))/1000));return seconds<60?seconds+' 秒前':Math.floor(seconds/60)+' 分钟前';};
 function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=text;return n;}
 function statusText(s){return {active:'进行中',completed:'已完成',interrupted:'已中断',unknown:'未归属',idle:'空闲'}[s]||s;}
-function fastLabel(tier,source){const label=tier==='fast'||tier==='priority'?'fast':tier==='default'?'default':tier==='ultrafast'?'ultra fast':'unknow';return label+(source==='inherited'?'（继承）':'');}
-function fastNote(tier,source){const note=tier?'日志中的请求设置：service_tier='+tier+'；不代表服务端实际采用的处理层级':'这段日志未记录对应服务层设置，无法确定服务层状态';return source==='inherited'?'按 Codex 规则从主对话继承；对话标签取当前偏好，历史轮次及响应按轮次开始时间匹配。'+note:note;}
+function fastLabel(tier,source){if(source==='ultrafast_unconfirmed')return '档位未确认';const label=tier==='fast'||tier==='priority'?'fast':tier==='default'?'default':tier==='ultrafast'?'ultra fast':tier?'unknow':'档位未上报';return label+(source==='fallback_estimate'?'（回退估算）':source==='inherited'?'（继承）':'');}
+function fastNote(tier,source){if(source==='fallback_estimate')return '父对话选择了 ultra fast。按当前额度档案的模型与时间规则估算回退档位。';if(source==='ultrafast_unconfirmed')return '仅有父对话的超快偏好，子代理档位无法确认。积分暂不计价。';const note=tier?'本地日志中的请求档位 '+tier:'本地日志未上报档位。已上报的模型和 token 可以用于单列的超快条件估算';return source==='inherited'?'按主对话的请求设置匹配。'+note:note;}
 function connection(text,bad=false){const n=$('connection');if(n.textContent!==text)n.textContent=text;n.classList.toggle('bad',bad);updateDiagnostics();}
 function notices(id,messages){const box=$(id),key=JSON.stringify(messages);if(box.dataset.messages!==key){box.replaceChildren(...messages.map(x=>el('p','',x)));box.dataset.messages=key;}box.classList.toggle('hidden',messages.length===0);}
 function updateDiagnostics(){const count=$('globalErrors').children.length+$('warnings').children.length+($('captureStatus').dataset.problem==='true'?1:0),bad=$('connection').classList.contains('bad'),pending=$('diagnosticLog').dataset.pending==='true';$('diagnostics').classList.toggle('has-issues',count>0||bad);const text=bad?'未连接':count?'注意 '+count:pending?'同步中':'正常';if($('diagnosticState').textContent!==text)$('diagnosticState').textContent=text;}

@@ -203,6 +203,7 @@ func (m *liveMonitor) hasActiveFamilyViews(now time.Time) bool {
 func (m *liveMonitor) family(id string, window int, all bool, rules liveQuotaRules) (liveFamilyUsage, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	rules = m.withTierFallbacks(rules)
 	sessions := m.sessions()
 	if sessions[id] == nil {
 		return liveFamilyUsage{}, false

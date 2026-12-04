@@ -372,9 +372,7 @@ func (s *liveSession) consume(line []byte, lineNumber int) {
 		t.Status = "active"
 		t.TimeToFirstTokenMS = nil
 		t.ServiceTier = s.serviceTier
-		if len(s.serviceTiers) > 0 {
-			t.ServiceTierSource = "logged"
-		}
+		t.ServiceTierSource = loggedServiceTierSource(s.serviceTier)
 		s.start, s.generatedEnd, s.firstGenerated = timePointer(at), nil, nil
 		s.sawStart = true
 	case kind == "turn_context":
@@ -391,9 +389,7 @@ func (s *liveSession) consume(line []byte, lineNumber int) {
 			s.current.Model = s.model
 			s.current.Effort = s.effort
 			s.current.ServiceTier = s.serviceTier
-			if len(s.serviceTiers) > 0 {
-				s.current.ServiceTierSource = "logged"
-			}
+			s.current.ServiceTierSource = loggedServiceTierSource(s.serviceTier)
 		}
 		if s.generatedEnd == nil {
 			s.start = timePointer(at)
@@ -501,9 +497,8 @@ func (s *liveSession) consumeUsage(p map[string]any, at time.Time) {
 		}
 	}
 	t.ServiceTier = s.serviceTier
-	if len(s.serviceTiers) > 0 {
-		r.ServiceTierSource, t.ServiceTierSource = "logged", "logged"
-	}
+	r.ServiceTierSource = loggedServiceTierSource(r.ServiceTier)
+	t.ServiceTierSource = r.ServiceTierSource
 	if s.start != nil {
 		r.StartedAt = *s.start
 	}

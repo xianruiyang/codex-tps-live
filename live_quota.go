@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// Codex credit rates, checked 2026-11-18. These are not API USD prices.
+// Codex credit rates, checked 2026-12-02. These are not API USD prices.
 // Included-plan capacity is inferred from observed quota movement, not a claim
 // that OpenAI denominates a subscription's allowance in purchased credits.
 type liveQuotaModelRate struct {
@@ -63,26 +63,28 @@ type liveQuotaSeries struct {
 }
 
 type liveQuotaRules struct {
-	AsOf        string               `json:"as_of"`
-	Sources     []map[string]string  `json:"sources"`
-	Models      []liveQuotaModelRate `json:"models"`
-	Basis       string               `json:"basis"`
-	Fast        float64              `json:"fast_multiplier"`
-	Ultra       float64              `json:"ultra_multiplier"`
-	Context     string               `json:"context_policy"`
-	ContextNote string               `json:"context_note"`
+	AsOf          string               `json:"as_of"`
+	Sources       []map[string]string  `json:"sources"`
+	Models        []liveQuotaModelRate `json:"models"`
+	Basis         string               `json:"basis"`
+	Fast          float64              `json:"fast_multiplier"`
+	Ultra         float64              `json:"ultra_multiplier"`
+	Context       string               `json:"context_policy"`
+	ContextNote   string               `json:"context_note"`
+	TierFallbacks []liveTierFallback   `json:"tier_fallbacks,omitempty"`
 }
 
 type liveQuotaModelCost struct {
-	Model       string  `json:"model"`
-	Tier        string  `json:"service_tier"`
-	Responses   int     `json:"responses"`
-	Input       int64   `json:"input"`
-	Cached      int64   `json:"cached"`
-	Output      int64   `json:"output"`
-	Credits     float64 `json:"credits"`
-	LongContext int     `json:"long_context_responses"`
-	Unpriced    int     `json:"unpriced"`
+	Model         string  `json:"model"`
+	Tier          string  `json:"service_tier"`
+	Responses     int     `json:"responses"`
+	Input         int64   `json:"input"`
+	Cached        int64   `json:"cached"`
+	Output        int64   `json:"output"`
+	Credits       float64 `json:"credits"`
+	LongContext   int     `json:"long_context_responses"`
+	Unpriced      int     `json:"unpriced"`
+	TierFallbacks int     `json:"tier_fallback_responses,omitempty"`
 }
 
 type liveQuotaTarget struct {
@@ -116,24 +118,25 @@ type liveQuotaMix struct {
 }
 
 type liveQuotaEstimate struct {
-	Status       string               `json:"status"`
-	Full         *float64             `json:"full_credits"`
-	FullLow      *float64             `json:"full_low"`
-	FullHigh     *float64             `json:"full_high"`
-	Used         *float64             `json:"used_credits"`
-	Remaining    *float64             `json:"remaining_credits"`
-	From         time.Time            `json:"from"`
-	To           time.Time            `json:"to"`
-	DeltaPercent float64              `json:"delta_percent"`
-	Credits      float64              `json:"credits"`
-	Priced       int                  `json:"priced_responses"`
-	Unpriced     int                  `json:"unpriced_responses"`
-	UnknownTier  int                  `json:"unknown_tier_responses"`
-	LongContext  int                  `json:"long_context_responses"`
-	Intervals    int                  `json:"intervals"`
-	Notes        []string             `json:"notes"`
-	Models       []liveQuotaModelCost `json:"model_breakdown"`
-	Target       liveQuotaTarget      `json:"target"`
+	Status        string               `json:"status"`
+	Full          *float64             `json:"full_credits"`
+	FullLow       *float64             `json:"full_low"`
+	FullHigh      *float64             `json:"full_high"`
+	Used          *float64             `json:"used_credits"`
+	Remaining     *float64             `json:"remaining_credits"`
+	From          time.Time            `json:"from"`
+	To            time.Time            `json:"to"`
+	DeltaPercent  float64              `json:"delta_percent"`
+	Credits       float64              `json:"credits"`
+	Priced        int                  `json:"priced_responses"`
+	Unpriced      int                  `json:"unpriced_responses"`
+	UnknownTier   int                  `json:"unknown_tier_responses"`
+	TierFallbacks int                  `json:"tier_fallback_responses,omitempty"`
+	LongContext   int                  `json:"long_context_responses"`
+	Intervals     int                  `json:"intervals"`
+	Notes         []string             `json:"notes"`
+	Models        []liveQuotaModelCost `json:"model_breakdown"`
+	Target        liveQuotaTarget      `json:"target"`
 }
 
 type liveQuotaChange struct {
@@ -180,7 +183,7 @@ func quotaRate(model string) (liveQuotaModelRate, bool) {
 
 func quotaSpeedMultiplier(rate liveQuotaModelRate, tier string, rules liveQuotaRules, at time.Time) (float64, bool) {
 	is62 := rate.Model == "gpt-6.2-astra" || rate.Model == "gpt-6.2-sol"
-	switch tier {
+	switch normalizeServiceTier(tier) {
 	case "default":
 		return 1, true
 	case "fast", "priority":
@@ -229,7 +232,7 @@ func quotaCost(u liveQuotaUsage, rules liveQuotaRules, at time.Time) (cost float
 }
 
 func quotaRules(r *http.Request) liveQuotaRules {
-	rules := liveQuotaRules{AsOf: "2026-11-18", Basis: "included", Fast: 2.5, Ultra: 8, Context: "standard", Models: liveQuotaModelRates,
+	rules := liveQuotaRules{AsOf: "2026-12-02", Basis: "included", Fast: 2.5, Ultra: 8, Context: "standard", Models: liveQuotaModelRates,
 		ContextNote: "完整上下文输入逐次计入，缓存输入按独立积分价；Codex 未明确公布长上下文额外倍率。当前按标准积分表校准等效容量。",
 		Sources: []map[string]string{
 			{"title": "Codex 积分表与额度说明", "url": "https://learn.chatgpt.com/docs/pricing"},
@@ -455,6 +458,13 @@ func classifyQuotaPoints(points []liveQuotaPoint) {
 	}
 }
 
+func (m *liveMonitor) withTierFallbacks(rules liveQuotaRules) liveQuotaRules {
+	if m.quota != nil {
+		rules.TierFallbacks = m.quota.tierFallbacks
+	}
+	return rules
+}
+
 func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo time.Time) liveQuotaData {
 	m.mu.Lock()
 	query := r.URL.Query()
@@ -474,7 +484,7 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 	now := time.Now()
 	m.trendViews["quota/"+view] = liveTrendRequest{from: earliest, seen: now}
 	m.updateTrendScope(now)
-	rules := quotaRules(r)
+	rules := m.withTierFallbacks(quotaRules(r))
 	data := liveQuotaData{
 		From: from, To: to, RecordFrom: recordFrom, RecordTo: recordTo,
 		UpdatedAt: m.updated, Files: len(m.files), Series: []liveQuotaSeries{}, Rules: rules,
@@ -501,6 +511,9 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 		return data
 	}
 	data.HistoryPath, data.HistoryError = m.quota.path, m.quota.errorText
+	if m.quota.tierRuleError != "" {
+		data.HistoryError = strings.TrimSpace(data.HistoryError + " " + m.quota.tierRuleError)
+	}
 	latestEnd := to
 	if includeHistory && recordTo.After(latestEnd) {
 		latestEnd = recordTo
@@ -510,6 +523,7 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 		if !record.At.After(latestEnd) {
 			if record.Usage != nil {
 				usage := *record.Usage
+				usage.ServiceTier, usage.ServiceTierSource = effectiveServiceTier(usage.Model, usage.ServiceTier, usage.ServiceTierSource, record.At, rules.TierFallbacks)
 				record.Usage = &usage
 			}
 			records = append(records, record)
@@ -617,12 +631,15 @@ func quotaUsageBetween(records []liveQuotaRecord, bucket string, from, to time.T
 			longCount++
 			group.LongContext++
 		}
-		if u.ServiceTier == "" || u.ServiceTier == "unknow" {
+		if normalizeServiceTier(u.ServiceTier) == "" || u.ServiceTier == "unknow" {
 			unknown++
 		}
 		if ok {
 			credits += cost
 			group.Credits += cost
+			if u.ServiceTierSource == "fallback_estimate" {
+				group.TierFallbacks++
+			}
 			priced++
 		} else {
 			unpriced++
@@ -715,6 +732,8 @@ func estimateQuota(group *liveQuotaSeries, records []liveQuotaRecord, rules live
 					total.Credits += model.Credits
 					total.LongContext += model.LongContext
 					total.Unpriced += model.Unpriced
+					total.TierFallbacks += model.TierFallbacks
+					e.TierFallbacks += model.TierFallbacks
 					models[key] = total
 				}
 			}
@@ -748,6 +767,9 @@ func estimateQuota(group *liveQuotaSeries, records []liveQuotaRecord, rules live
 	if e.Unpriced > 0 {
 		e.Notes = append(e.Notes, fmt.Sprintf("区间内 %d 次响应的额度桶、模型或速度档位无法确定，未按零消耗处理；当前点估计只覆盖已知部分，可能明显偏低，上界未知。", e.Unpriced))
 	}
+	if e.TierFallbacks > 0 {
+		e.Notes = append(e.Notes, fmt.Sprintf("%d 次子代理响应按本地规则估算回退档位。积分包含这部分估算。", e.TierFallbacks))
+	}
 	if e.LongContext > 0 && rules.Context == "standard" {
 		e.Notes = append(e.Notes, "包含 >272K 上下文请求，已计算其全部输入与缓存；Codex 额外长上下文倍率未确认，可切换 API 情景比较。")
 	}
@@ -763,7 +785,7 @@ func estimateQuota(group *liveQuotaSeries, records []liveQuotaRecord, rules live
 			e.Remaining = quotaPointer(full * latest.RemainingPercent / 100)
 		}
 		e.Status = "provisional"
-		if e.DeltaPercent >= precision+2 && e.Unpriced == 0 && pending == 0 && !latest.Expired {
+		if e.DeltaPercent >= precision+2 && e.Unpriced == 0 && e.TierFallbacks == 0 && pending == 0 && !latest.Expired {
 			e.Status = "estimated"
 		}
 	} else {

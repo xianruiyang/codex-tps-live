@@ -13,10 +13,11 @@ type liveQuotaCapacityHistory struct {
 }
 
 type liveQuotaCapacityPoint struct {
-	At           time.Time `json:"at"`
-	FullCredits  *float64  `json:"full_credits"`
-	Intervals    int       `json:"intervals"`
-	DeltaPercent float64   `json:"delta_percent"`
+	At            time.Time `json:"at"`
+	FullCredits   *float64  `json:"full_credits"`
+	Intervals     int       `json:"intervals"`
+	DeltaPercent  float64   `json:"delta_percent"`
+	TierFallbacks int       `json:"tier_fallback_responses,omitempty"`
 }
 
 func rollingQuotaCapacity(ctx context.Context, group *liveQuotaSeries, records []liveQuotaRecord, rules liveQuotaRules, from, to time.Time, lookback time.Duration) liveQuotaCapacityHistory {
@@ -29,7 +30,11 @@ func rollingQuotaCapacity(ctx context.Context, group *liveQuotaSeries, records [
 	history.StepSeconds = step.Seconds()
 
 	scratch := make([]liveQuotaPoint, len(group.Points))
-	intervalCosts := make(map[[2]time.Time]float64)
+	type intervalCost struct {
+		credits   float64
+		fallbacks int
+	}
+	intervalCosts := make(map[[2]time.Time]intervalCost)
 	for at := from; ; at = at.Add(step) {
 		if ctx.Err() != nil {
 			break
@@ -54,11 +59,16 @@ func rollingQuotaCapacity(ctx context.Context, group *liveQuotaSeries, records [
 				key := [2]time.Time{anchor.At, point.At}
 				cost, known := intervalCosts[key]
 				if !known {
-					cost, _, _, _, _, _ = quotaUsageBetween(records, group.Bucket, anchor.At, point.At, rules)
+					credits, _, _, _, _, models := quotaUsageBetween(records, group.Bucket, anchor.At, point.At, rules)
+					cost.credits = credits
+					for _, model := range models {
+						cost.fallbacks += model.TierFallbacks
+					}
 					intervalCosts[key] = cost
 				}
-				if cost > 0 {
-					credits += cost
+				if cost.credits > 0 {
+					credits += cost.credits
+					result.TierFallbacks += cost.fallbacks
 					result.DeltaPercent += point.UsedPercent - anchor.UsedPercent
 					result.Intervals++
 				}

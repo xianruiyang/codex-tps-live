@@ -55,6 +55,7 @@ type liveTrendPoint struct {
 	Agent                string          `json:"agent"`
 	Child                bool            `json:"child"`
 	Inherited            bool            `json:"inherited"`
+	ServiceTierSource    string          `json:"service_tier_source,omitempty"`
 	Transport            string          `json:"transport"`
 	TransportSource      string          `json:"transport_source"`
 	TransportFallback    bool            `json:"transport_fallback"`
@@ -127,6 +128,7 @@ func (m *liveMonitor) trends(from, to time.Time, view string) liveTrendData {
 		}
 	}
 	sessions := m.sessions()
+	fallbacks := m.withTierFallbacks(liveQuotaRules{}).TierFallbacks
 	groups := map[string]*liveTrendSeries{}
 	for _, file := range sessions {
 		s := file.session
@@ -143,7 +145,7 @@ func (m *liveMonitor) trends(from, to time.Time, view string) liveTrendData {
 					data.Untimed++
 					continue
 				}
-				fillResponseServiceTier(s, &r, sessions)
+				fillResponseServiceTier(s, &r, sessions, fallbacks)
 				tier := ""
 				switch r.ServiceTier {
 				case "fast", "priority":
@@ -168,7 +170,7 @@ func (m *liveMonitor) trends(from, to time.Time, view string) liveTrendData {
 						agent = "子代理"
 					}
 				}
-				group.Points = append(group.Points, liveTrendPoint{At: r.RecordedAt.UnixMilli(), OutputTPS: *r.TPS.Output, VisibleTPS: *r.TPS.Visible, PerceivedTPS: *r.TPS.Perceived, ActualTPS: r.TPS.Actual, ActualEstimated: r.TPS.ActualEstimated, ActualMin: r.TPS.ActualMin, ActualMax: r.TPS.ActualMax, ActualRange: r.TPS.ActualRange, GenerationSeconds: r.GenerationSeconds, GenerationMinSeconds: r.GenerationMinSeconds, GenerationMaxSeconds: r.GenerationMaxSeconds, TTFT: r.TTFT, Output: r.Tokens.Output, Reasoning: r.Tokens.Reasoning, Seconds: r.Seconds, SessionID: s.ID, Turn: turn.Number, Response: r.TurnIndex, Agent: agent, Child: s.ParentID != "", Inherited: r.ServiceTierSource == "inherited", Transport: r.Transport, TransportSource: r.TransportSource, TransportFallback: r.TransportFallback, TransportInferred: r.TransportInferred, TransportNote: r.TransportNote})
+				group.Points = append(group.Points, liveTrendPoint{At: r.RecordedAt.UnixMilli(), OutputTPS: *r.TPS.Output, VisibleTPS: *r.TPS.Visible, PerceivedTPS: *r.TPS.Perceived, ActualTPS: r.TPS.Actual, ActualEstimated: r.TPS.ActualEstimated, ActualMin: r.TPS.ActualMin, ActualMax: r.TPS.ActualMax, ActualRange: r.TPS.ActualRange, GenerationSeconds: r.GenerationSeconds, GenerationMinSeconds: r.GenerationMinSeconds, GenerationMaxSeconds: r.GenerationMaxSeconds, TTFT: r.TTFT, Output: r.Tokens.Output, Reasoning: r.Tokens.Reasoning, Seconds: r.Seconds, SessionID: s.ID, Turn: turn.Number, Response: r.TurnIndex, Agent: agent, Child: s.ParentID != "", Inherited: r.ServiceTierSource == "inherited", ServiceTierSource: r.ServiceTierSource, Transport: r.Transport, TransportSource: r.TransportSource, TransportFallback: r.TransportFallback, TransportInferred: r.TransportInferred, TransportNote: r.TransportNote})
 			}
 		}
 		if inRange {

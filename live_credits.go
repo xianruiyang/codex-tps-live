@@ -3,10 +3,13 @@ package codextps
 // Credits are an estimate at the selected Codex credit rates. Unknown model or
 // speed data stays unpriced, rather than silently contributing zero cost.
 type liveCreditUsage struct {
-	Value       *float64 `json:"value"`
-	Priced      int      `json:"priced_responses"`
-	Unpriced    int      `json:"unpriced_responses"`
-	LongContext int      `json:"long_context_responses"`
+	Value              *float64 `json:"value"`
+	Priced             int      `json:"priced_responses"`
+	Unpriced           int      `json:"unpriced_responses"`
+	LongContext        int      `json:"long_context_responses"`
+	UltrafastEstimate  *float64 `json:"ultrafast_estimate,omitempty"`
+	UltrafastEstimated int      `json:"ultrafast_estimated_responses,omitempty"`
+	NoUltrafastRate    int      `json:"no_ultrafast_rate_responses,omitempty"`
 }
 
 type liveCreditPolicy struct {
@@ -29,7 +32,8 @@ func creditPolicy(rules liveQuotaRules) liveCreditPolicy {
 }
 
 func priceResponse(response *liveResponse, rules liveQuotaRules) liveCreditUsage {
-	cost, priced, long := quotaCost(liveQuotaUsage{Model: response.Model, ServiceTier: response.ServiceTier, Tokens: response.Tokens}, rules, response.RecordedAt)
+	request := liveQuotaUsage{Model: response.Model, ServiceTier: response.ServiceTier, Tokens: response.Tokens}
+	cost, priced, long := quotaCost(request, rules, response.RecordedAt)
 	usage := liveCreditUsage{}
 	if long {
 		usage.LongContext = 1
@@ -38,6 +42,19 @@ func priceResponse(response *liveResponse, rules liveQuotaRules) liveCreditUsage
 		usage.Value, usage.Priced = quotaPointer(cost), 1
 	} else {
 		usage.Unpriced = 1
+		// The alternate price applies only to a missing setting. It must stay
+		// separate from counted usage and never enters quota calibration.
+		switch normalizeServiceTier(request.ServiceTier) {
+		case "":
+			request.ServiceTier = "ultrafast"
+			if estimate, supported, _ := quotaCost(request, rules, response.RecordedAt); supported {
+				usage.UltrafastEstimate, usage.UltrafastEstimated = quotaPointer(estimate), 1
+			}
+		case "ultrafast":
+			if rate, known := quotaRate(request.Model); known && !rate.Ultrafast {
+				usage.NoUltrafastRate = 1
+			}
+		}
 	}
 	response.Credits = &usage
 	return usage
@@ -50,9 +67,17 @@ func (usage *liveCreditUsage) add(other liveCreditUsage) {
 		}
 		*usage.Value += *other.Value
 	}
+	if other.UltrafastEstimate != nil {
+		if usage.UltrafastEstimate == nil {
+			usage.UltrafastEstimate = quotaPointer(0)
+		}
+		*usage.UltrafastEstimate += *other.UltrafastEstimate
+		usage.UltrafastEstimated += other.UltrafastEstimated
+	}
 	usage.Priced += other.Priced
 	usage.Unpriced += other.Unpriced
 	usage.LongContext += other.LongContext
+	usage.NoUltrafastRate += other.NoUltrafastRate
 }
 
 func turnCredits(s *liveSession, turn *liveTurn, sessions map[string]*liveFile, rules liveQuotaRules) liveCreditUsage {
@@ -60,7 +85,7 @@ func turnCredits(s *liveSession, turn *liveTurn, sessions map[string]*liveFile, 
 	for _, response := range turn.Responses {
 		// Resolve the response's historical tier, including subagent inheritance,
 		// before pricing. Do not use a turn's latest model or speed for all rows.
-		fillResponseServiceTier(s, &response, sessions)
+		fillResponseServiceTier(s, &response, sessions, rules.TierFallbacks)
 		usage.add(priceResponse(&response, rules))
 	}
 	return usage

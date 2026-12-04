@@ -442,9 +442,7 @@ func sessionView(f *liveFile, now time.Time, window int) liveSessionView {
 	v.AgentNickname, v.AgentRole = s.AgentNickname, s.AgentRole
 	v.AgentPath = s.AgentPath
 	v.ServiceTier = s.serviceTier
-	if len(s.serviceTiers) > 0 {
-		v.ServiceTierSource = "logged"
-	}
+	v.ServiceTierSource = loggedServiceTierSource(v.ServiceTier)
 	v.HistoryPending = f.historyPending(window)
 	if v.Indexing {
 		v.LatestResponse = nil
@@ -489,7 +487,7 @@ func (m *liveMonitor) snapshot(window int, policies ...liveQuotaRules) liveSnaps
 	for _, f := range m.files {
 		f.requestWindow(window)
 	}
-	rules := creditRules(policies)
+	rules := m.withTierFallbacks(creditRules(policies))
 	policy := liveCreditCacheKey(rules)
 	result := liveSnapshot{Home: m.home, Days: m.days, IntervalMS: m.interval.Milliseconds(), UpdatedAt: m.updated, Errors: m.errors, Sessions: []liveSessionView{}, CreditRules: creditPolicy(rules), ShowArchivedByDefault: m.showArchived}
 	result.CaptureStatus = m.captureStatus
@@ -545,13 +543,20 @@ func (m *liveMonitor) detail(id string, offset, limit, window int, policies ...l
 	s := f.session
 	f.requestWindow(window)
 	start := windowStart(s, window)
-	rules := creditRules(policies)
+	rules := m.withTierFallbacks(creditRules(policies))
 	out := liveDetail{Session: m.cachedSessionView(f, time.Now(), window, sessions, rules, liveCreditCacheKey(rules)), Turns: []liveTurnView{}, Total: len(s.Turns) - start, Offset: offset, CreditRules: creditPolicy(rules)}
 	for i := len(s.Turns) - 1 - offset; i >= start && len(out.Turns) < limit; i-- {
 		copy := *s.Turns[i]
 		copy.Metrics = m.timedTurn(s, s.Turns[i])
 		if copy.ServiceTierSource == "" {
-			copy.ServiceTier, copy.ServiceTierSource = inheritedServiceTier(s, sessions, copy.StartedAt, false)
+			if count := len(copy.Responses); count > 0 {
+				response := copy.Responses[count-1]
+				fillResponseServiceTier(s, &response, sessions, rules.TierFallbacks)
+				copy.ServiceTier, copy.ServiceTierSource = response.ServiceTier, response.ServiceTierSource
+			} else {
+				copy.ServiceTier, copy.ServiceTierSource = inheritedServiceTier(s, sessions, copy.StartedAt, false)
+				copy.ServiceTier, copy.ServiceTierSource = effectiveServiceTier(copy.Model, copy.ServiceTier, copy.ServiceTierSource, copy.StartedAt, rules.TierFallbacks)
+			}
 		}
 		if s.ParentID != "" && (copy.Title == "" || copy.Title == "等待用户轮次信息") {
 			if name := s.agentName(); name != "" {
@@ -581,10 +586,10 @@ func (m *liveMonitor) responses(id, turnID string, policies ...liveQuotaRules) (
 		return nil, false
 	}
 	rows := append([]liveResponse{}, t.Responses...)
-	rules := creditRules(policies)
+	rules := m.withTierFallbacks(creditRules(policies))
 	for i := range rows {
 		m.enrichTiming(f.session, t, &rows[i])
-		fillResponseServiceTier(f.session, &rows[i], sessions)
+		fillResponseServiceTier(f.session, &rows[i], sessions, rules.TierFallbacks)
 		priceResponse(&rows[i], rules)
 	}
 	return rows, true
