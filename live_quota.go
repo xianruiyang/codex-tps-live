@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// Codex credit rates, checked 2026-12-02. These are not API USD prices.
+// Codex credit rates, checked 2026-12-12 for GPT-6.3 Astra.
 // Included-plan capacity is inferred from observed quota movement, not a claim
 // that OpenAI denominates a subscription's allowance in purchased credits.
 type liveQuotaModelRate struct {
@@ -21,6 +21,7 @@ type liveQuotaModelRate struct {
 }
 
 var liveQuotaModelRates = []liveQuotaModelRate{
+	{Model: "gpt-6.3-astra", Input: 200, Cached: 10, Output: 1000},
 	{Model: "gpt-6.2-astra", Input: 200, Cached: 10, Output: 1000, Ultrafast: true},
 	{Model: "gpt-6.2-sol", Input: 50, Cached: 2.5, Output: 250, Ultrafast: true},
 	{Model: "gpt-6-astra", Input: 250, Cached: 25, Output: 1250, Ultrafast: true},
@@ -38,6 +39,8 @@ var liveQuotaModelRates = []liveQuotaModelRate{
 
 // The official promotion ends at midnight March 1 Pacific time (UTC−08:00).
 var quota62UltrafastPromoEnd = time.Date(2027, time.March, 1, 8, 0, 0, 0, time.UTC)
+
+var quotaBusinessFastPromoEnd = time.Date(2027, time.January, 1, 8, 0, 0, 0, time.UTC)
 
 type liveQuotaPoint struct {
 	At               time.Time `json:"at"`
@@ -88,14 +91,15 @@ type liveQuotaModelCost struct {
 }
 
 type liveQuotaTarget struct {
-	Model        string       `json:"model"`
-	Tier         string       `json:"tier"`
-	Multiplier   *float64     `json:"speed_multiplier,omitempty"`
-	TokensFull   *float64     `json:"total_tokens_full"`
-	TokensRemain *float64     `json:"total_tokens_remaining"`
-	MixedRate    *float64     `json:"credits_per_million_mixed_tokens"`
-	Mix          liveQuotaMix `json:"mix"`
-	LongContext  bool         `json:"long_context"`
+	Model           string       `json:"model"`
+	Tier            string       `json:"tier"`
+	Multiplier      *float64     `json:"speed_multiplier,omitempty"`
+	AllowanceWeight *float64     `json:"allowance_weight,omitempty"`
+	TokensFull      *float64     `json:"total_tokens_full"`
+	TokensRemain    *float64     `json:"total_tokens_remaining"`
+	MixedRate       *float64     `json:"credits_per_million_mixed_tokens"`
+	Mix             liveQuotaMix `json:"mix"`
+	LongContext     bool         `json:"long_context"`
 }
 
 type liveQuotaMix struct {
@@ -181,13 +185,16 @@ func quotaRate(model string) (liveQuotaModelRate, bool) {
 	return liveQuotaModelRate{}, false
 }
 
-func quotaSpeedMultiplier(rate liveQuotaModelRate, tier string, rules liveQuotaRules, at time.Time) (float64, bool) {
+func quotaSpeedMultiplier(rate liveQuotaModelRate, tier string, rules liveQuotaRules, at time.Time, plan string) (float64, bool) {
 	is62 := rate.Model == "gpt-6.2-astra" || rate.Model == "gpt-6.2-sol"
 	switch normalizeServiceTier(tier) {
 	case "default":
 		return 1, true
 	case "fast", "priority":
-		if is62 {
+		if rate.Model == "gpt-6.3-astra" && (plan == "business" || plan == "team") && !at.IsZero() && at.Before(quotaBusinessFastPromoEnd) {
+			return 1, true
+		}
+		if is62 || rate.Model == "gpt-6.3-astra" {
 			return 2, true
 		}
 		return rules.Fast, true
@@ -212,13 +219,32 @@ func quotaSpeedMultiplier(rate liveQuotaModelRate, tier string, rules liveQuotaR
 	}
 }
 
+func quotaAllowanceWeight(rate liveQuotaModelRate, rules liveQuotaRules, plan string) (float64, bool) {
+	if rate.Model != "gpt-6.3-astra" || rules.Basis != "included" {
+		return 1, true
+	}
+	// The published allowance comparison gives an approximate workload ratio,
+	// not an exact per-token debit schedule. Use it only on the named plans.
+	switch plan {
+	case "plus", "pro", "prolite", "business", "team":
+		return 1.0 / 3, true
+	default:
+		return 0, false
+	}
+}
+
 func quotaCost(u liveQuotaUsage, rules liveQuotaRules, at time.Time) (cost float64, priced, long bool) {
 	long = u.Tokens.Input > 272000
 	rate, ok := quotaRate(u.Model)
 	if !ok || u.Tokens.Input < 0 || u.Tokens.Output < 0 || u.Tokens.Cached < 0 || u.Tokens.Cached > u.Tokens.Input {
 		return 0, false, long
 	}
-	multiplier, ok := quotaSpeedMultiplier(rate, u.ServiceTier, rules, at)
+	plan := strings.ToLower(strings.TrimSpace(u.planType))
+	multiplier, ok := quotaSpeedMultiplier(rate, u.ServiceTier, rules, at, plan)
+	if !ok {
+		return 0, false, long
+	}
+	weight, ok := quotaAllowanceWeight(rate, rules, plan)
 	if !ok {
 		return 0, false, long
 	}
@@ -227,16 +253,17 @@ func quotaCost(u liveQuotaUsage, rules liveQuotaRules, at time.Time) (cost float
 		// This optional scenario is API guidance, not a confirmed Codex credit rule.
 		inputMultiplier, outputMultiplier = 2, 1.5
 	}
-	cost = (float64(u.Tokens.Input-u.Tokens.Cached)*rate.Input*inputMultiplier + float64(u.Tokens.Cached)*rate.Cached*inputMultiplier + float64(u.Tokens.Output)*rate.Output*outputMultiplier) * multiplier / 1e6
+	cost = (float64(u.Tokens.Input-u.Tokens.Cached)*rate.Input*inputMultiplier + float64(u.Tokens.Cached)*rate.Cached*inputMultiplier + float64(u.Tokens.Output)*rate.Output*outputMultiplier) * multiplier * weight / 1e6
 	return cost, true, long
 }
 
 func quotaRules(r *http.Request) liveQuotaRules {
-	rules := liveQuotaRules{AsOf: "2026-12-02", Basis: "included", Fast: 2.5, Ultra: 8, Context: "standard", Models: liveQuotaModelRates,
+	rules := liveQuotaRules{AsOf: "2026-12-12", Basis: "included", Fast: 2.5, Ultra: 8, Context: "standard", Models: liveQuotaModelRates,
 		ContextNote: "完整上下文输入逐次计入，缓存输入按独立积分价；Codex 未明确公布长上下文额外倍率。当前按标准积分表校准等效容量。",
 		Sources: []map[string]string{
 			{"title": "Codex 积分表与额度说明", "url": "https://learn.chatgpt.com/docs/pricing"},
 			{"title": "Codex Fast / Ultrafast 倍率", "url": "https://learn.chatgpt.com/docs/agent-configuration/speed"},
+			{"title": "GPT-6.3 Astra 订阅用量对比", "url": "https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex"},
 			{"title": "API 长上下文规则（仅供情景假设）", "url": "https://developers.openai.com/api/docs/pricing"},
 		}}
 	if r != nil && r.URL.Query().Get("basis") == "credits" {
@@ -259,7 +286,7 @@ func newQuotaTarget(r *http.Request, rules liveQuotaRules, asOf time.Time) liveQ
 	}
 	target := liveQuotaTarget{Model: model, Tier: tier, Mix: liveQuotaMix{Source: "insufficient", MinResponses: 10}}
 	if rate, ok := quotaRate(model); ok {
-		if multiplier, priced := quotaSpeedMultiplier(rate, tier, rules, asOf); priced {
+		if multiplier, priced := quotaSpeedMultiplier(rate, tier, rules, asOf, ""); priced {
 			target.Multiplier = quotaPointer(multiplier)
 		}
 	}
@@ -268,13 +295,20 @@ func newQuotaTarget(r *http.Request, rules liveQuotaRules, asOf time.Time) liveQ
 
 func quotaPointer(n float64) *float64 { return &n }
 
-func quotaTargetMix(target liveQuotaTarget, records []liveQuotaRecord, bucket string, rules liveQuotaRules, asOf time.Time) liveQuotaTarget {
+func quotaTargetMix(target liveQuotaTarget, records []liveQuotaRecord, bucket string, rules liveQuotaRules, asOf time.Time, plan string) liveQuotaTarget {
 	// Choose the target's observed workload after ten responses. Until then,
 	// prefer whichever of Astra and Sol has more actual records in this range.
 	// A small sample remains visible as provisional; never invent a fixed mix.
 	targetModel := target.Model
 	if rate, ok := quotaRate(targetModel); ok {
 		targetModel = rate.Model
+		plan = strings.ToLower(strings.TrimSpace(plan))
+		if multiplier, priced := quotaSpeedMultiplier(rate, target.Tier, rules, asOf, plan); priced {
+			target.Multiplier = quotaPointer(multiplier)
+		}
+		if weight, priced := quotaAllowanceWeight(rate, rules, plan); priced && weight != 1 {
+			target.AllowanceWeight = quotaPointer(weight)
+		}
 	}
 	byModel := map[string][]liveQuotaRecord{}
 	for _, record := range records {
@@ -323,7 +357,7 @@ func quotaTargetMix(target liveQuotaTarget, records []liveQuotaRecord, bucket st
 		// length. Applying a long-context rule to an average would be wrong.
 		// The sample supplies token proportions. The selected range end supplies
 		// the rate for the target capacity estimate, including any promotions.
-		pricedCost, priced, long := quotaCost(liveQuotaUsage{Model: target.Model, ServiceTier: target.Tier, Tokens: t}, rules, asOf)
+		pricedCost, priced, long := quotaCost(liveQuotaUsage{Model: target.Model, ServiceTier: target.Tier, Tokens: t, planType: plan}, rules, asOf)
 		cost += pricedCost
 		valid = valid && priced
 		if long {
@@ -565,7 +599,7 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 		data.Forecast = &forecast
 		calcStart := sort.Search(calcEnd, func(i int) bool { return !records[i].At.Before(from) })
 		calcRecords := records[calcStart:calcEnd]
-		target := quotaTargetMix(data.Estimate.Target, calcRecords, group.Bucket, data.Rules, to)
+		target := quotaTargetMix(data.Estimate.Target, calcRecords, group.Bucket, data.Rules, to, last.PlanType)
 		estimate, changes := estimateQuota(group, calcRecords, data.Rules, target, from, calcPending)
 		data.Estimate = estimate
 		for i := len(changes) - 1; i >= 0; i-- {
@@ -613,6 +647,7 @@ func quotaUsageBetween(records []liveQuotaRecord, bucket string, from, to time.T
 			continue
 		}
 		u := *record.Usage
+		u.planType = record.PlanType
 		cost, ok, long := quotaCost(u, rules, record.At)
 		if record.Bucket != bucket {
 			ok = false
@@ -765,10 +800,22 @@ func estimateQuota(group *liveQuotaSeries, records []liveQuotaRecord, rules live
 		e.Notes = append(e.Notes, "当前快照缺少可靠的周期或重置时间，无法确认其窗口边界；请谨慎使用容量估计。")
 	}
 	if e.Unpriced > 0 {
-		e.Notes = append(e.Notes, fmt.Sprintf("区间内 %d 次响应的额度桶、模型或速度档位无法确定，未按零消耗处理；当前点估计只覆盖已知部分，可能明显偏低，上界未知。", e.Unpriced))
+		e.Notes = append(e.Notes, fmt.Sprintf("区间内 %d 次响应缺少适用的额度桶、模型、速度档位或套餐计价依据。当前点估计只覆盖已知部分，可能明显偏低，上界未知。", e.Unpriced))
 	}
 	if e.TierFallbacks > 0 {
 		e.Notes = append(e.Notes, fmt.Sprintf("%d 次子代理响应按本地规则估算回退档位。积分包含这部分估算。", e.TierFallbacks))
+	}
+	allowanceApproximation := e.Target.AllowanceWeight != nil
+	if rules.Basis == "included" {
+		for _, model := range e.Models {
+			if rate, ok := quotaRate(model.Model); ok && rate.Model == "gpt-6.3-astra" && model.Credits > 0 {
+				allowanceApproximation = true
+				break
+			}
+		}
+	}
+	if allowanceApproximation {
+		e.Notes = append(e.Notes, "GPT-6.3 Astra 已按适用套餐约 3 倍可用量推算，订阅内采用约 1/3 的等效积分权重。")
 	}
 	if e.LongContext > 0 && rules.Context == "standard" {
 		e.Notes = append(e.Notes, "包含 >272K 上下文请求，已计算其全部输入与缓存；Codex 额外长上下文倍率未确认，可切换 API 情景比较。")
@@ -785,7 +832,7 @@ func estimateQuota(group *liveQuotaSeries, records []liveQuotaRecord, rules live
 			e.Remaining = quotaPointer(full * latest.RemainingPercent / 100)
 		}
 		e.Status = "provisional"
-		if e.DeltaPercent >= precision+2 && e.Unpriced == 0 && e.TierFallbacks == 0 && pending == 0 && !latest.Expired {
+		if e.DeltaPercent >= precision+2 && e.Unpriced == 0 && e.TierFallbacks == 0 && !allowanceApproximation && pending == 0 && !latest.Expired {
 			e.Status = "estimated"
 		}
 	} else {

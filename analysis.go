@@ -132,7 +132,7 @@ func analyzeRollout(rolloutPath, expectedSessionID, codexHome string) (AnalysisR
 	}
 	defer file.Close()
 
-	var turnID, model, effort string
+	var turnID, model, effort, configuredEffort string
 	var samplingStart, generatedEnd *time.Time
 	turnResponseIndex := 0
 	sawTaskStarted := false
@@ -185,14 +185,24 @@ func analyzeRollout(rolloutPath, expectedSessionID, codexHome string) (AnalysisR
 						if value, ok := payload["model"].(string); ok {
 							model = value
 						}
-						if value, ok := payload["effort"].(string); ok {
+						if value := textField(payload, "effort"); value != "" {
 							effort = value
+						} else if configuredEffort != "" {
+							effort = configuredEffort
 						}
 						if generatedEnd == nil {
 							samplingStart = timePointer(timestamp)
 						}
+					case recordType == "event_msg" && payloadType == "thread_settings_applied":
+						if id := textField(payload, "thread_id"); id == "" || id == result.SessionID {
+							settings, _ := payload["thread_settings"].(map[string]any)
+							configuredEffort = textField(settings, "reasoning_effort")
+						}
 					case recordType == "event_msg" && payloadType == "task_started":
 						sawTaskStarted = true
+						if configuredEffort != "" {
+							effort = configuredEffort
+						}
 						if value, ok := payload["turn_id"].(string); ok {
 							turnID = value
 						}

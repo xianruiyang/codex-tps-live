@@ -32,7 +32,7 @@ func creditPolicy(rules liveQuotaRules) liveCreditPolicy {
 }
 
 func priceResponse(response *liveResponse, rules liveQuotaRules) liveCreditUsage {
-	request := liveQuotaUsage{Model: response.Model, ServiceTier: response.ServiceTier, Tokens: response.Tokens}
+	request := liveQuotaUsage{Model: response.Model, ServiceTier: response.ServiceTier, Tokens: response.Tokens, planType: response.quotaPlanType}
 	cost, priced, long := quotaCost(request, rules, response.RecordedAt)
 	usage := liveCreditUsage{}
 	if long {

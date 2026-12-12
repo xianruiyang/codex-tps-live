@@ -9,13 +9,15 @@ import (
 )
 
 type liveTailSeed struct {
-	start          int64
-	previous       *liveTokens
-	latest         time.Time
-	oversized      bool
-	serviceTier    string
-	serviceTierAt  time.Time
-	hasServiceTier bool
+	start            int64
+	previous         *liveTokens
+	latest           time.Time
+	oversized        bool
+	serviceTier      string
+	serviceTierAt    time.Time
+	hasServiceTier   bool
+	settingsThreadID string
+	configuredEffort string
 }
 
 // Locate complete turn boundaries backwards, but replay their events forwards.
@@ -50,12 +52,15 @@ func locateLiveTailSince(file *os.File, size int64, window int, since time.Time)
 				Timestamp string `json:"timestamp"`
 				Payload   struct {
 					Type           string         `json:"type"`
+					ThreadID       string         `json:"thread_id"`
 					ThreadSettings map[string]any `json:"thread_settings"`
 				} `json:"payload"`
 			}
 			if json.Unmarshal(line, &row) == nil && row.Type == "event_msg" && row.Payload.Type == "thread_settings_applied" {
 				if at, err := time.Parse(time.RFC3339Nano, row.Timestamp); err == nil {
 					seed.serviceTier = textField(row.Payload.ThreadSettings, "service_tier")
+					seed.settingsThreadID = row.Payload.ThreadID
+					seed.configuredEffort = textField(row.Payload.ThreadSettings, "reasoning_effort")
 					seed.serviceTierAt = at
 					seed.hasServiceTier = true
 				}
@@ -205,6 +210,10 @@ func (f *liveFile) initialize(file *os.File, info os.FileInfo) error {
 			f.session.lastTotal = seed.previous
 			if seed.hasServiceTier {
 				f.session.applyServiceTier(seed.serviceTier, seed.serviceTierAt)
+				if seed.settingsThreadID == "" || seed.settingsThreadID == f.session.ID {
+					f.session.configuredEffort = seed.configuredEffort
+					f.session.effort = seed.configuredEffort
+				}
 			}
 		}
 	}

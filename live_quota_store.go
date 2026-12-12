@@ -45,6 +45,7 @@ type liveQuotaUsage struct {
 	ServiceTier       string     `json:"service_tier"`
 	ServiceTierSource string     `json:"service_tier_source,omitempty"`
 	Tokens            liveTokens `json:"tokens"`
+	planType          string
 }
 
 func quotaUsageFrom(r *liveResponse) *liveQuotaUsage {

@@ -151,15 +151,16 @@ type liveResponse struct {
 	TPS                  liveRates        `json:"tps"`
 	TimingNote           string           `json:"timing_note,omitempty"`
 	Credits              *liveCreditUsage `json:"credits,omitempty"`
-	TTFT                 *liveFirstToken  `json:"ttft,omitempty"`
-	GenerationSeconds    float64          `json:"generation_seconds"`
-	GenerationMinSeconds float64          `json:"generation_min_seconds"`
-	GenerationMaxSeconds float64          `json:"generation_max_seconds"`
-	Transport            string           `json:"transport"`
-	TransportSource      string           `json:"transport_source"`
-	TransportFallback    bool             `json:"transport_fallback"`
-	TransportInferred    bool             `json:"transport_inferred"`
-	TransportNote        string           `json:"transport_note"`
+	quotaPlanType        string
+	TTFT                 *liveFirstToken `json:"ttft,omitempty"`
+	GenerationSeconds    float64         `json:"generation_seconds"`
+	GenerationMinSeconds float64         `json:"generation_min_seconds"`
+	GenerationMaxSeconds float64         `json:"generation_max_seconds"`
+	Transport            string          `json:"transport"`
+	TransportSource      string          `json:"transport_source"`
+	TransportFallback    bool            `json:"transport_fallback"`
+	TransportInferred    bool            `json:"transport_inferred"`
+	TransportNote        string          `json:"transport_note"`
 }
 type liveTurn struct {
 	ID                 string         `json:"id"`
@@ -197,6 +198,7 @@ type liveSession struct {
 	turnsByID           map[string]*liveTurn
 	current             *liveTurn
 	model, effort       string
+	configuredEffort    string
 	serviceTier         string
 	serviceTiers        []liveTierSetting
 	start, generatedEnd *time.Time
@@ -359,6 +361,10 @@ func (s *liveSession) consume(line []byte, lineNumber int) {
 		}
 		settings, _ := p["thread_settings"].(map[string]any)
 		s.applyServiceTier(textField(settings, "service_tier"), at)
+		s.configuredEffort = textField(settings, "reasoning_effort")
+		if s.configuredEffort != "" && (s.current == nil || s.current.Status != "active") {
+			s.effort = s.configuredEffort
+		}
 	case kind == "event_msg" && event == "task_started":
 		id := textField(p, "turn_id")
 		if id == "" {
@@ -370,6 +376,10 @@ func (s *liveSession) consume(line []byte, lineNumber int) {
 		}
 		t := s.turn(id, at)
 		t.Status = "active"
+		if s.configuredEffort != "" {
+			s.effort = s.configuredEffort
+		}
+		t.Effort = s.effort
 		t.TimeToFirstTokenMS = nil
 		t.ServiceTier = s.serviceTier
 		t.ServiceTierSource = loggedServiceTierSource(s.serviceTier)
@@ -384,6 +394,8 @@ func (s *liveSession) consume(line []byte, lineNumber int) {
 		}
 		if effort := textField(p, "effort"); effort != "" {
 			s.effort = effort
+		} else if s.configuredEffort != "" {
+			s.effort = s.configuredEffort
 		}
 		if s.current != nil {
 			s.current.Model = s.model
@@ -489,6 +501,8 @@ func (s *liveSession) consumeUsage(p map[string]any, at time.Time) {
 	}
 	t := s.current
 	r := liveResponse{Index: s.Metrics.Responses + 1, TurnIndex: len(t.Responses) + 1, TurnID: t.ID, Model: s.model, Effort: s.effort, ServiceTier: s.serviceTier, RecordedAt: at, Tokens: usage}
+	limits, _ := p["rate_limits"].(map[string]any)
+	r.quotaPlanType = textField(limits, "plan_type")
 	// Only accept a native value explicitly scoped to last_token_usage. The
 	// task_complete value is turn-wide and remains on liveTurn instead.
 	if value, ok := last["time_to_first_token_ms"].(json.Number); ok {
