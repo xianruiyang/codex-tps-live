@@ -24,7 +24,7 @@ import (
 //go:embed web/index.html web/family.html web/trends.html web/quota.html web/nodes.html web/node_plans.html web/ws_diagnostics.html web/traffic.html
 var liveAssets embed.FS
 
-const liveVersion = "0.22.5"
+const liveVersion = "0.22.7"
 
 // RunLive starts a loopback-only dashboard. Codex logs remain read-only. Only
 // authorized node tests and their saved continuations make outbound probes.
@@ -86,19 +86,12 @@ func RunLive(arguments []string, stdout, stderr io.Writer) int {
 	defer proxyDiagnostics.close()
 	traffic := openLiveTraffic(ctx, monitor, *clashHome, *dataDir)
 	defer traffic.close()
+	pollDone := make(chan struct{})
 	go func() {
-		monitor.poll()
-		ticker := time.NewTicker(*interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				monitor.poll()
-			}
-		}
+		defer close(pollDone)
+		monitor.runPoller(ctx)
 	}()
+	defer func() { stop(); <-pollDone }()
 	mux := http.NewServeMux()
 	nodes.register(mux)
 	plans.register(mux)
@@ -135,7 +128,17 @@ func RunLive(arguments []string, stdout, stderr io.Writer) int {
 		}
 	})
 	mux.HandleFunc("/api/changes", func(w http.ResponseWriter, r *http.Request) {
-		writeLiveJSON(w, monitor.changes(r.URL.Query().Get("id"), r.URL.Query().Get("page"), r.URL.Query().Get("view")))
+		q := r.URL.Query()
+		quotaOnly := q.Get("page") == "quota" && q.Get("only") == "quota"
+		changes := monitor.changes(q.Get("id"), q.Get("page"), q.Get("view"), quotaOnly)
+		if quotaOnly {
+			writeLiveJSON(w, struct {
+				ViewExpired bool   `json:"view_expired,omitempty"`
+				Quota       string `json:"quota_revision"`
+			}{changes.ViewExpired, changes.Quota})
+			return
+		}
+		writeLiveJSON(w, changes)
 	})
 	mux.HandleFunc("/family", func(w http.ResponseWriter, r *http.Request) {
 		page, _ := liveAssets.ReadFile("web/family.html")
@@ -153,7 +156,14 @@ func RunLive(arguments []string, stdout, stderr io.Writer) int {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		writeLiveJSON(w, monitor.trends(from, to, r.URL.Query().Get("view")))
+		q := r.URL.Query()
+		compact := q.Get("compact") == "1"
+		data := monitor.trendData(from, to, q.Get("view"), compact && q.Get("updates") == "1", q.Get("cursor"))
+		if compact {
+			writeLiveJSON(w, compactLiveTrends(data))
+		} else {
+			writeLiveJSON(w, data)
+		}
 	})
 	mux.HandleFunc("/quota", func(w http.ResponseWriter, r *http.Request) {
 		page, _ := liveAssets.ReadFile("web/quota.html")
@@ -183,7 +193,7 @@ func RunLive(arguments []string, stdout, stderr io.Writer) int {
 		writeLiveJSON(w, detail)
 	})
 	mux.HandleFunc("/api/responses", func(w http.ResponseWriter, r *http.Request) {
-		rows, ok := monitor.responses(r.URL.Query().Get("id"), r.URL.Query().Get("turn"), quotaRules(r))
+		rows, ok := monitor.responsePage(r.URL.Query().Get("id"), r.URL.Query().Get("turn"), queryInt(r, "end", 0, 1<<31-1), queryInt(r, "limit", 0, 1<<31-1), quotaRules(r))
 		if !ok {
 			http.Error(w, "turn not found", http.StatusNotFound)
 			return

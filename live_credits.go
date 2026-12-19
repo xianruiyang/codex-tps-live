@@ -80,13 +80,35 @@ func (usage *liveCreditUsage) add(other liveCreditUsage) {
 	usage.NoUltrafastRate += other.NoUltrafastRate
 }
 
+type liveTurnCredits struct {
+	key       livePricingKey
+	inherited string
+	count     int
+	usage     liveCreditUsage
+}
+
+// Called under the monitor write lock. A rebuilt log creates new turns;
+// within a turn only new responses need pricing while the policy and
+// historical parent tier remain unchanged.
 func turnCredits(s *liveSession, turn *liveTurn, sessions map[string]*liveFile, rules liveQuotaRules) liveCreditUsage {
+	key := liveCreditCacheKey(rules)
+	inherited, _ := inheritedServiceTier(s, sessions, turn.StartedAt, false)
+	start := 0
 	usage := liveCreditUsage{}
-	for _, response := range turn.Responses {
+	if prev := turn.credits; prev != nil && prev.key == key && prev.inherited == inherited && prev.count <= len(turn.Responses) {
+		if prev.count == len(turn.Responses) {
+			return prev.usage
+		}
+		start = prev.count
+		// Older snapshots may still be encoding these pointers.
+		usage.add(prev.usage)
+	}
+	for _, response := range turn.Responses[start:] {
 		// Resolve the response's historical tier, including subagent inheritance,
 		// before pricing. Do not use a turn's latest model or speed for all rows.
 		fillResponseServiceTier(s, &response, sessions, rules.TierFallbacks)
 		usage.add(priceResponse(&response, rules))
 	}
+	turn.credits = &liveTurnCredits{key: key, inherited: inherited, count: len(turn.Responses), usage: usage}
 	return usage
 }

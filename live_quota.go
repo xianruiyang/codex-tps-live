@@ -53,6 +53,8 @@ type liveQuotaPoint struct {
 	Expired          bool      `json:"expired"`
 	PlanType         string    `json:"plan_type,omitempty"`
 	Stale            bool      `json:"stale,omitempty"`
+	staleCount       int
+	baselineReady    bool
 }
 
 type liveQuotaSeries struct {
@@ -295,7 +297,7 @@ func newQuotaTarget(r *http.Request, rules liveQuotaRules, asOf time.Time) liveQ
 
 func quotaPointer(n float64) *float64 { return &n }
 
-func quotaTargetMix(target liveQuotaTarget, records []liveQuotaRecord, bucket string, rules liveQuotaRules, asOf time.Time, plan string) liveQuotaTarget {
+func quotaTargetMix(target liveQuotaTarget, records []*liveQuotaRecord, bucket string, rules liveQuotaRules, asOf time.Time, plan string) liveQuotaTarget {
 	// Choose the target's observed workload after ten responses. Until then,
 	// prefer whichever of Astra and Sol has more actual records in this range.
 	// A small sample remains visible as provisional; never invent a fixed mix.
@@ -310,7 +312,7 @@ func quotaTargetMix(target liveQuotaTarget, records []liveQuotaRecord, bucket st
 			target.AllowanceWeight = quotaPointer(weight)
 		}
 	}
-	byModel := map[string][]liveQuotaRecord{}
+	byModel := map[string][]*liveQuotaRecord{}
 	for _, record := range records {
 		if record.Bucket != bucket || record.Usage == nil {
 			continue
@@ -375,6 +377,8 @@ func quotaTargetMix(target liveQuotaTarget, records []liveQuotaRecord, bucket st
 	return target
 }
 
+const quotaContinuity = 6 * time.Hour
+
 func quotaWindowChanged(a, b liveQuotaPoint) bool {
 	return a.WindowMinutes != b.WindowMinutes ||
 		(a.PlanType != "" && b.PlanType != "" && a.PlanType != b.PlanType) ||
@@ -412,7 +416,7 @@ func quotaShortRollback(points []liveQuotaPoint, index int, accepted liveQuotaPo
 	// not merge sustained lower usage or cross a quota window/continuity boundary.
 	nearAccepted := current.At.Sub(accepted.At) <= 2*time.Minute
 	for _, next := range points[index+1:] {
-		if next.At.Sub(accepted.At) > 6*time.Hour || quotaWindowChanged(accepted, next) {
+		if next.At.Sub(accepted.At) > quotaContinuity || quotaWindowChanged(accepted, next) {
 			break
 		}
 		if next.UsedPercent >= accepted.UsedPercent {
@@ -440,55 +444,31 @@ func quotaRecordRange(r *http.Request, from, to time.Time) (time.Time, time.Time
 
 // Build quota segments through a single as-of time. Later reports can confirm
 // a stale rollback, so a longer chart must not change an earlier estimate.
-func quotaSeriesByWindow(records []liveQuotaRecord, now time.Time) map[string]*liveQuotaSeries {
-	groups := map[string]*liveQuotaSeries{}
-	for _, record := range records {
-		for name, window := range map[string]*liveQuotaWindow{"primary": record.Primary, "secondary": record.Secondary} {
-			if window == nil {
-				continue
-			}
-			id := record.Bucket + "/" + name
-			g := groups[id]
-			if g == nil {
-				g = &liveQuotaSeries{ID: id, Bucket: record.Bucket, Window: name, LimitName: record.LimitName, PlanType: record.PlanType, Points: []liveQuotaPoint{}}
-				groups[id] = g
-			}
-			g.WindowMinutes, g.PlanType = window.WindowMinutes, record.PlanType
-			g.Points = append(g.Points, liveQuotaPoint{At: record.At, UsedPercent: window.UsedPercent, RemainingPercent: max(0, 100-window.UsedPercent), ResetsAt: window.ResetsAt, WindowMinutes: window.WindowMinutes, PlanType: record.PlanType, Balance: record.Balance, Expired: window.ResetsAt > 0 && window.ResetsAt <= now.Unix()})
-		}
-	}
-	for _, g := range groups {
-		sort.SliceStable(g.Points, func(i, j int) bool {
-			if g.Points[i].At.Equal(g.Points[j].At) {
-				return g.Points[i].UsedPercent < g.Points[j].UsedPercent
-			}
-			return g.Points[i].At.Before(g.Points[j].At)
-		})
-		classifyQuotaPoints(g.Points)
-	}
-	return groups
-}
-
 func classifyQuotaPoints(points []liveQuotaPoint) {
 	if len(points) == 0 {
 		return
 	}
-	segment := 1
+	// The first point is either the start of history or an accepted checkpoint.
+	if points[0].Segment == 0 {
+		points[0].Segment = 1
+	}
 	accepted := points[0]
-	for i := range points {
-		points[i].Stale = false
-		if i > 0 {
-			current := points[i]
-			if quotaShortRollback(points, i, accepted) {
-				points[i].Stale, points[i].Segment = true, segment
-				continue
-			}
-			if current.UsedPercent < accepted.UsedPercent || quotaWindowChanged(accepted, current) || current.At.Sub(accepted.At) > 6*time.Hour {
-				segment++
-			}
+	for i := 1; i < len(points); i++ {
+		current := &points[i]
+		current.Segment, current.staleCount = accepted.Segment, points[i-1].staleCount
+		current.baselineReady = accepted.baselineReady
+		current.Stale = quotaShortRollback(points, i, accepted)
+		if current.Stale {
+			current.staleCount++
+			continue
 		}
-		points[i].Segment = segment
-		accepted = points[i]
+		if current.UsedPercent < accepted.UsedPercent || quotaWindowChanged(accepted, *current) || current.At.Sub(accepted.At) > quotaContinuity {
+			current.Segment++
+			current.baselineReady = false
+		} else if current.UsedPercent > accepted.UsedPercent {
+			current.baselineReady = true
+		}
+		accepted = *current
 	}
 }
 
@@ -500,6 +480,8 @@ func (m *liveMonitor) withTierFallbacks(rules liveQuotaRules) liveQuotaRules {
 }
 
 func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo time.Time) liveQuotaData {
+	idx := &m.quotaIndex
+	idx.mu.Lock()
 	m.mu.Lock()
 	query := r.URL.Query()
 	view := query.Get("view")
@@ -516,7 +498,7 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 		earliest = recordFrom.Add(-lookback)
 	}
 	now := time.Now()
-	m.trendViews["quota/"+view] = liveTrendRequest{from: earliest, seen: now}
+	m.trendViews["quota/"+view] = liveTrendRequest{from: earliest, calcFrom: from, seen: now}
 	m.updateTrendScope(now)
 	rules := m.withTierFallbacks(quotaRules(r))
 	data := liveQuotaData{
@@ -542,6 +524,7 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 	if m.quota == nil {
 		data.HistoryError = "额度记录尚未初始化"
 		m.mu.Unlock()
+		idx.mu.Unlock()
 		return data
 	}
 	data.HistoryPath, data.HistoryError = m.quota.path, m.quota.errorText
@@ -552,27 +535,33 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 	if includeHistory && recordTo.After(latestEnd) {
 		latestEnd = recordTo
 	}
-	records := make([]liveQuotaRecord, 0, len(m.quota.records))
-	for _, record := range m.quota.records {
-		if !record.At.After(latestEnd) {
-			if record.Usage != nil {
-				usage := *record.Usage
-				usage.ServiceTier, usage.ServiceTierSource = effectiveServiceTier(usage.Model, usage.ServiceTier, usage.ServiceTierSource, record.At, rules.TierFallbacks)
-				record.Usage = &usage
-			}
-			records = append(records, record)
-		}
-	}
-	// History renders from this snapshot without blocking log ingestion.
+	seed, updates := m.quota.takeIndexChanges()
 	m.mu.Unlock()
-	sort.Slice(records, func(i, j int) bool {
-		if records[i].At.Equal(records[j].At) {
-			return records[i].ID < records[j].ID
+	idx.update(seed, updates)
+	records := idx.snapshot(earliest, latestEnd)
+	sharedEnd := includeHistory && recordTo.Equal(to)
+	since := from
+	if sharedEnd {
+		since = earliest
+	}
+	calcGroups := idx.series(since, to, now)
+	var recordGroups map[string]*liveQuotaSeries
+	if sharedEnd {
+		// Share immutable points, keeping calculation and chart ranges distinct.
+		recordGroups = calcGroups
+		if since.Before(from) {
+			calcGroups = make(map[string]*liveQuotaSeries, len(recordGroups))
+			for id, group := range recordGroups {
+				g := *group
+				g.Points = g.Points[quotaStableAnchor(g.Points, from):]
+				calcGroups[id] = &g
+			}
 		}
-		return records[i].At.Before(records[j].At)
-	})
+	} else if includeHistory {
+		recordGroups = idx.series(earliest, recordTo, now)
+	}
+	idx.mu.Unlock()
 	calcEnd := sort.Search(len(records), func(i int) bool { return records[i].At.After(to) })
-	calcGroups := quotaSeriesByWindow(records[:calcEnd], now)
 	for _, g := range calcGroups {
 		data.Series = append(data.Series, *g)
 	}
@@ -610,10 +599,6 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 	}
 	if includeHistory {
 		recordEnd := sort.Search(len(records), func(i int) bool { return records[i].At.After(recordTo) })
-		recordGroups := calcGroups
-		if recordEnd != calcEnd {
-			recordGroups = quotaSeriesByWindow(records[:recordEnd], now)
-		}
 		history := rollingQuotaCapacity(r.Context(), recordGroups[selected], records[:recordEnd], rules, recordFrom, minTime(recordTo, now), lookback)
 		data.CapacityHistory = &history
 	}
@@ -622,7 +607,7 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 		points := data.Series[i].Points
 		start := sort.Search(len(points), func(j int) bool { return !points[j].At.Before(from) })
 		points = points[start:]
-		compact := make([]liveQuotaPoint, 0, len(points))
+		compact := make([]liveQuotaPoint, 0, min(len(points), 256))
 		for j, point := range points {
 			if j > 0 && j+1 < len(points) && !point.Stale && !points[j-1].Stale && !points[j+1].Stale && point.Segment == points[j-1].Segment && point.Segment == points[j+1].Segment && point.UsedPercent == points[j-1].UsedPercent && point.UsedPercent == points[j+1].UsedPercent {
 				continue
@@ -634,7 +619,7 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 	return data
 }
 
-func quotaUsageBetween(records []liveQuotaRecord, bucket string, from, to time.Time, rules liveQuotaRules) (float64, int, int, int, int, []liveQuotaModelCost) {
+func quotaUsageBetween(records []*liveQuotaRecord, bucket string, from, to time.Time, rules liveQuotaRules) (float64, int, int, int, int, []liveQuotaModelCost) {
 	var credits float64
 	priced, unpriced, unknown, longCount := 0, 0, 0, 0
 	groups := map[string]*liveQuotaModelCost{}
@@ -648,6 +633,9 @@ func quotaUsageBetween(records []liveQuotaRecord, bucket string, from, to time.T
 		}
 		u := *record.Usage
 		u.planType = record.PlanType
+		if u.ServiceTier == "ultrafast" {
+			u.ServiceTier, u.ServiceTierSource = effectiveServiceTier(u.Model, u.ServiceTier, u.ServiceTierSource, record.At, rules.TierFallbacks)
+		}
 		cost, ok, long := quotaCost(u, rules, record.At)
 		if record.Bucket != bucket {
 			ok = false
@@ -666,7 +654,8 @@ func quotaUsageBetween(records []liveQuotaRecord, bucket string, from, to time.T
 			longCount++
 			group.LongContext++
 		}
-		if normalizeServiceTier(u.ServiceTier) == "" || u.ServiceTier == "unknow" {
+		switch normalizeServiceTier(u.ServiceTier) {
+		case "", "unknown", "unknow":
 			unknown++
 		}
 		if ok {
@@ -696,6 +685,7 @@ func quotaUsageBetween(records []liveQuotaRecord, bucket string, from, to time.T
 
 func forEachQuotaChange(points []liveQuotaPoint, from time.Time, visit func(anchor, point liveQuotaPoint, excluded bool)) (baselineReady bool, staleCount int) {
 	anchor := points[0]
+	baselineReady, staleCount = anchor.baselineReady, anchor.staleCount
 	for _, point := range points[1:] {
 		if point.Stale {
 			staleCount++
@@ -727,7 +717,7 @@ func quotaCalibrationCompatible(point, latest liveQuotaPoint) bool {
 		(point.PlanType == "" || latest.PlanType == "" || point.PlanType == latest.PlanType)
 }
 
-func estimateQuota(group *liveQuotaSeries, records []liveQuotaRecord, rules liveQuotaRules, target liveQuotaTarget, from time.Time, pending int) (liveQuotaEstimate, []liveQuotaChange) {
+func estimateQuota(group *liveQuotaSeries, records []*liveQuotaRecord, rules liveQuotaRules, target liveQuotaTarget, from time.Time, pending int) (liveQuotaEstimate, []liveQuotaChange) {
 	e := liveQuotaEstimate{Status: "insufficient", Target: target, Notes: []string{}, Models: []liveQuotaModelCost{}}
 	changes := []liveQuotaChange{}
 	points := group.Points

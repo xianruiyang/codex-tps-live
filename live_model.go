@@ -176,6 +176,11 @@ type liveTurn struct {
 	TimeToFirstTokenMS *int64         `json:"time_to_first_token_ms"`
 	Metrics            liveMetrics    `json:"metrics"`
 	Responses          []liveResponse `json:"-"`
+	lastEvidence       time.Time
+	trendID            uint64
+	unorderedResponses bool
+	timing             *liveTurnTiming
+	credits            *liveTurnCredits
 }
 type liveSession struct {
 	ID                  string
@@ -207,6 +212,7 @@ type liveSession struct {
 	lastTotal           *liveTokens
 	lastUsageKey        string
 	quotaPending        []liveQuotaRecord
+	trendRevision       uint64
 }
 
 func newLiveSession(id string) *liveSession {
@@ -291,24 +297,80 @@ func (s *liveSession) setTitle(p map[string]any) {
 		s.Title = text
 	}
 }
-func (s *liveSession) consume(line []byte, lineNumber int) {
+
+type liveLogEntry struct {
+	line    int
+	at      time.Time
+	kind    string
+	payload map[string]any
+	warning string
+}
+
+// Long tool results, images, reasoning and context envelopes dominate large
+// rollouts. Decode only the fields used for response boundaries in those rows.
+// Keep the full decoder for titles, metadata, counters and settings.
+func decodeLiveEntry(line []byte, lineNumber int) liveLogEntry {
+	if len(line) >= 2048 {
+		var header struct {
+			Timestamp string `json:"timestamp"`
+			Type      string `json:"type"`
+			Payload   struct {
+				Type   string `json:"type"`
+				Role   string `json:"role"`
+				TurnID string `json:"turn_id"`
+				Model  string `json:"model"`
+				Effort string `json:"effort"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(line, &header) == nil {
+			p := header.Payload
+			entry := liveLogEntry{kind: header.Type}
+			entry.at, _ = time.Parse(time.RFC3339Nano, header.Timestamp)
+			switch header.Type {
+			case "turn_context":
+				entry.payload = map[string]any{"turn_id": p.TurnID, "model": p.Model, "effort": p.Effort}
+				return entry
+			case "response_item":
+				if p.Role != "user" {
+					entry.payload = map[string]any{"type": p.Type, "role": p.Role}
+					return entry
+				}
+			case "event_msg":
+				switch p.Type {
+				case "thread_settings_applied", "task_started", "task_complete", "turn_aborted", "user_message", "token_count":
+				default:
+					return entry
+				}
+			case "session_meta":
+			default:
+				return entry
+			}
+		}
+	}
 	var row map[string]any
 	d := json.NewDecoder(bytes.NewReader(line))
 	d.UseNumber()
 	if err := d.Decode(&row); err != nil {
-		s.warn(fmt.Sprintf("当前加载段第 %d 行 JSON 无法解析，已跳过；其余日志继续采集", lineNumber))
+		return liveLogEntry{warning: fmt.Sprintf("当前加载段第 %d 行 JSON 无法解析，已跳过；其余日志继续采集", lineNumber)}
+	}
+	at, _ := time.Parse(time.RFC3339Nano, textField(row, "timestamp"))
+	p, _ := row["payload"].(map[string]any)
+	return liveLogEntry{line: lineNumber, at: at, kind: textField(row, "type"), payload: p}
+}
+
+func (s *liveSession) consume(entry liveLogEntry) {
+	if entry.warning != "" {
+		s.warn(entry.warning)
 		return
 	}
-	at, err := time.Parse(time.RFC3339Nano, textField(row, "timestamp"))
-	if err != nil {
+	at, kind, p := entry.at, entry.kind, entry.payload
+	if at.IsZero() {
 		s.warn("部分日志缺少有效时间戳，无法纳入统计")
 		return
 	}
 	if at.After(s.UpdatedAt) {
 		s.UpdatedAt = at
 	}
-	p, _ := row["payload"].(map[string]any)
-	kind := textField(row, "type")
 	event := textField(p, "type")
 	// Imported histories contain their own task/turn events. Only a setting
 	// explicitly addressed to this thread ends that inherited context.
@@ -320,6 +382,7 @@ func (s *liveSession) consume(line []byte, lineNumber int) {
 	}
 	switch {
 	case kind == "session_meta":
+		s.trendRevision++
 		if id := textField(p, "id"); id != "" {
 			// Keep the old parser's checkpoint identity solely for history lookup.
 			s.legacyID = id
@@ -360,15 +423,17 @@ func (s *liveSession) consume(line []byte, lineNumber int) {
 			return
 		}
 		settings, _ := p["thread_settings"].(map[string]any)
+		s.trendRevision++
 		s.applyServiceTier(textField(settings, "service_tier"), at)
 		s.configuredEffort = textField(settings, "reasoning_effort")
 		if s.configuredEffort != "" && (s.current == nil || s.current.Status != "active") {
 			s.effort = s.configuredEffort
 		}
 	case kind == "event_msg" && event == "task_started":
+		s.trendRevision++
 		id := textField(p, "turn_id")
 		if id == "" {
-			id = fmt.Sprintf("local-%d", lineNumber)
+			id = fmt.Sprintf("local-%d", entry.line)
 		}
 		if s.current != nil && s.current.ID != id && s.current.Status == "active" {
 			s.current.Status = "interrupted"
@@ -412,6 +477,7 @@ func (s *liveSession) consume(line []byte, lineNumber int) {
 			t = s.turnsByID[id]
 		}
 		if t != nil {
+			s.trendRevision++
 			t.Status = "completed"
 			if event == "turn_aborted" {
 				t.Status = "interrupted"
@@ -539,7 +605,12 @@ func (s *liveSession) consumeUsage(p map[string]any, at time.Time) {
 	if usage.Reasoning > usage.Output || usage.Cached > usage.Input {
 		s.warn("部分日志的 token 分项超过所属总项，请核对原始记录")
 	}
+	if n := len(t.Responses); n > 0 && r.RecordedAt.Before(t.Responses[n-1].RecordedAt) {
+		t.unorderedResponses = true
+	}
 	t.Responses = append(t.Responses, r)
+	s.trendRevision++
+	t.lastEvidence = maxTime(t.lastEvidence, maxTime(at, r.CompletedAt))
 	t.Metrics.add(r)
 	s.Metrics.add(r)
 	if at.After(s.LastResponseAt) {

@@ -189,7 +189,7 @@ ON CONFLICT(at,connection,session) DO UPDATE SET upload=upload+excluded.upload,d
 			if err != nil {
 				return err
 			}
-			if _, err = tx.ExecContext(ctx, "INSERT INTO traffic_sessions(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", candidate.Session.ID, string(data)); err != nil {
+			if _, err = tx.ExecContext(ctx, "INSERT INTO traffic_sessions(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE traffic_sessions.data<>excluded.data", candidate.Session.ID, string(data)); err != nil {
 				return err
 			}
 		}

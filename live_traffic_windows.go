@@ -31,9 +31,15 @@ var trafficProcessImage = syscall.NewLazyDLL("kernel32.dll").NewProc("QueryFullP
 func liveTrafficOwners(connections []liveTrafficWireConnection) (map[string]liveTrafficOwner, string) {
 	out := map[string]liveTrafficOwner{}
 	wanted := map[string]bool{}
+	wantedPorts := make(map[uint16]bool, len(connections))
 	for _, c := range connections {
 		port := liveTrafficPort(c.Metadata.SourcePort)
 		if port != "" && port != "0" && c.Metadata.Network == "tcp" {
+			n, err := strconv.ParseUint(port, 10, 16)
+			if err != nil {
+				continue
+			}
+			wantedPorts[uint16(n)] = true
 			wanted[liveTrafficSocketKey(c.Metadata.SourceIP, port)] = true
 		}
 	}
@@ -41,6 +47,7 @@ func liveTrafficOwners(connections []liveTrafficWireConnection) (map[string]live
 		return out, ""
 	}
 	processes := map[uint32]string{}
+	var buf []uint16
 	failed := false
 	for _, family := range []uintptr{2, 23} {
 		var size uint32
@@ -76,13 +83,17 @@ func liveTrafficOwners(connections []liveTrafficWireConnection) (map[string]live
 		}
 		for i := 0; i < count; i++ {
 			row := table[4+i*rowSize : 4+(i+1)*rowSize]
+			port := binary.BigEndian.Uint16(row[portOffset : portOffset+2])
+			if !wantedPorts[port] {
+				continue
+			}
 			var ip net.IP
 			if family == 2 {
 				ip = net.IP(row[4:8])
 			} else {
 				ip = net.IP(row[:16])
 			}
-			key := liveTrafficSocketKey(ip.String(), strconv.Itoa(int(binary.BigEndian.Uint16(row[portOffset:portOffset+2]))))
+			key := net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))
 			if !wanted[key] {
 				continue
 			}
@@ -90,7 +101,9 @@ func liveTrafficOwners(connections []liveTrafficWireConnection) (map[string]live
 			name, known := processes[pid]
 			if !known {
 				if handle, err := syscall.OpenProcess(0x1000, false, pid); err == nil {
-					buf := make([]uint16, 32768)
+					if buf == nil {
+						buf = make([]uint16, 32768)
+					}
 					n := uint32(len(buf))
 					ok, _, _ := trafficProcessImage.Call(uintptr(handle), 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&n)))
 					syscall.CloseHandle(handle)

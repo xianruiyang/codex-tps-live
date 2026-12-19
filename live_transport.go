@@ -78,15 +78,16 @@ func (m *liveMonitor) fillTransport(s *liveSession, turn *liveTurn, r *liveRespo
 	}
 	before := timingRange(m.timings.threads[s.ID], turn.StartedAt, r.StartedAt)
 	priorFallback := false
-	for _, e := range before {
-		if e.turn != turn.ID {
-			continue
-		}
-		if e.kind == "http_fallback" {
-			priorFallback = true
-		} else if e.kind == "websocket_request" || e.kind == "mixed_request" {
-			// New explicit WS evidence is not overridden by older client state.
-			priorFallback = false
+	if m.timings.fallbackThreads[s.ID] {
+		for i := len(before) - 1; i >= 0; i-- {
+			e := &before[i]
+			if e.turn != turn.ID {
+				continue
+			}
+			if e.kind == "http_fallback" || e.kind == "websocket_request" || e.kind == "mixed_request" {
+				priorFallback = e.kind == "http_fallback"
+				break
+			}
 		}
 	}
 	var lastHTTP, lastWS time.Time

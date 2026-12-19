@@ -63,7 +63,8 @@ type liveQuotaHistory struct {
 	resetReady    bool
 	path          string
 	errorText     string
-	records       map[string]liveQuotaRecord
+	records       map[string]*liveQuotaRecord
+	indexChanges  map[string]*liveQuotaRecord
 	dirty         map[string]liveQuotaRecord
 	flushedAt     time.Time
 	waitingTier   map[string]liveQuotaTierWait
@@ -139,7 +140,7 @@ func (s *liveSession) captureQuota(p map[string]any, at time.Time, previous int)
 }
 
 func openLiveQuotaHistory(home, dataDir, profile string) *liveQuotaHistory {
-	h := &liveQuotaHistory{records: map[string]liveQuotaRecord{}, dirty: map[string]liveQuotaRecord{}, waitingTier: map[string]liveQuotaTierWait{}}
+	h := &liveQuotaHistory{records: map[string]*liveQuotaRecord{}, dirty: map[string]liveQuotaRecord{}, waitingTier: map[string]liveQuotaTierWait{}}
 	if dataDir == "" {
 		base, err := os.UserCacheDir()
 		if err != nil {
@@ -173,15 +174,65 @@ func openLiveQuotaHistory(home, dataDir, profile string) *liveQuotaHistory {
 		return h
 	}
 	defer f.Close()
-	reader := bufio.NewReader(f)
+	loadedAt := time.Now().Unix()
+	h.resetReady = true
+	reader := bufio.NewReaderSize(f, 128*1024)
+	// Snapshots usually repeat the same windows and balance for many
+	// consecutive requests. Their values are immutable after publication.
+	var previous *liveQuotaRecord
+	var lastUsage *liveQuotaUsage
+	remember := func(record *liveQuotaRecord) {
+		if previous != nil && previous.Bucket == record.Bucket {
+			record.Bucket = previous.Bucket
+			if previous.LimitName == record.LimitName {
+				record.LimitName = previous.LimitName
+			}
+			if previous.PlanType == record.PlanType {
+				record.PlanType = previous.PlanType
+			}
+			if equalQuotaValue(previous.Primary, record.Primary) {
+				record.Primary = previous.Primary
+			}
+			if equalQuotaValue(previous.Secondary, record.Secondary) {
+				record.Secondary = previous.Secondary
+			}
+			if equalQuotaValue(previous.Balance, record.Balance) {
+				record.Balance = previous.Balance
+			}
+		}
+		if usage := record.Usage; usage != nil {
+			if lastUsage != nil {
+				if usage.Model == lastUsage.Model {
+					usage.Model = lastUsage.Model
+				}
+				if usage.Effort == lastUsage.Effort {
+					usage.Effort = lastUsage.Effort
+				}
+				if usage.ServiceTier == lastUsage.ServiceTier {
+					usage.ServiceTier = lastUsage.ServiceTier
+				}
+			}
+			lastUsage = usage
+		}
+		previous = record
+		h.records[record.ID] = record
+		h.observeReset(*record, loadedAt)
+	}
 	var offset int64
 	for {
-		line, readErr := reader.ReadBytes('\n')
+		line, readErr := reader.ReadSlice('\n')
+		if readErr == bufio.ErrBufferFull {
+			// Preserve support for oversized legacy records and truncated tails.
+			head := bytes.Clone(line)
+			var rest []byte
+			rest, readErr = reader.ReadBytes('\n')
+			line = append(head, rest...)
+		}
 		if readErr == io.EOF {
 			if len(line) > 0 {
 				var record liveQuotaRecord
 				if err := json.Unmarshal(line, &record); err == nil && record.ID != "" && !record.At.IsZero() {
-					h.records[record.ID] = record
+					remember(&record)
 					if _, err := f.Write([]byte{'\n'}); err != nil {
 						h.errorText = "额度历史末行缺少换行，修复失败: " + err.Error()
 					}
@@ -205,7 +256,7 @@ func openLiveQuotaHistory(home, dataDir, profile string) *liveQuotaHistory {
 			h.errorText = "额度历史包含无法解析的记录，已保留原文件；其余记录继续加载"
 			continue
 		}
-		h.records[record.ID] = record
+		remember(&record)
 	}
 	return h
 }
@@ -224,7 +275,14 @@ func (h *liveQuotaHistory) existingRecordID(record liveQuotaRecord) string {
 	return record.ID
 }
 
+func equalQuotaValue[T comparable](a, b *T) bool {
+	return a == b || (a != nil && b != nil && *a == *b)
+}
+
 func (h *liveQuotaHistory) put(record liveQuotaRecord) {
+	// These fields are only for matching and pricing the incoming checkpoint.
+	// Do not pin a second copy of every response in the permanent history.
+	record.response, record.legacyID = nil, ""
 	if old, ok := h.records[record.ID]; ok {
 		// Later backfill can have a better checkpoint baseline or inherited tier.
 		// A quota-only replay must never erase already recorded usage.
@@ -234,16 +292,21 @@ func (h *liveQuotaHistory) put(record liveQuotaRecord) {
 			record.Usage.ServiceTier = old.Usage.ServiceTier
 			record.Usage.ServiceTierSource = old.Usage.ServiceTierSource
 		}
-		if record.Usage != nil && old.Usage != nil && record.Usage.Model == "" {
+		if record.Usage != nil && old.Usage != nil && record.Usage != old.Usage && record.Usage.Model == "" {
 			record.Usage.Model = old.Usage.Model
 		}
-		a, _ := json.Marshal(old)
-		b, _ := json.Marshal(record)
-		if bytes.Equal(a, b) {
+		if old.At.Equal(record.At) && old.Bucket == record.Bucket && old.LimitName == record.LimitName &&
+			old.PlanType == record.PlanType && equalQuotaValue(old.Primary, record.Primary) &&
+			equalQuotaValue(old.Secondary, record.Secondary) && equalQuotaValue(old.Balance, record.Balance) &&
+			equalQuotaValue(old.Usage, record.Usage) {
 			return
 		}
 	}
-	h.records[record.ID] = record
+	// Published records are immutable. Readers may retain them outside m.mu.
+	h.records[record.ID] = &record
+	if h.indexChanges != nil {
+		h.indexChanges[record.ID] = &record
+	}
 	h.dirty[record.ID] = record
 	h.revision++
 	if h.resetReady {
@@ -268,7 +331,7 @@ func (h *liveQuotaHistory) advanceClock(now int64) {
 	}
 	h.nextReset = 0
 	for _, record := range h.records {
-		h.observeReset(record, now)
+		h.observeReset(*record, now)
 	}
 	h.resetReady = true
 }
@@ -321,13 +384,16 @@ func (h *liveQuotaHistory) flush(force bool) {
 }
 
 func (m *liveMonitor) collectQuota(files []*liveFile) {
-	sessions := m.sessions()
+	var sessions map[string]*liveFile
 	for _, file := range files {
 		for _, f := range []*liveFile{file, file.backfill} {
 			if f == nil || len(f.session.quotaPending) == 0 {
 				continue
 			}
 			if m.quota != nil {
+				if sessions == nil {
+					sessions = m.sessions()
+				}
 				for _, record := range f.session.quotaPending {
 					record.ID = m.quota.existingRecordID(record)
 					if record.response != nil {
@@ -349,7 +415,10 @@ func (m *liveMonitor) collectQuota(files []*liveFile) {
 			f.session.quotaPending = nil
 		}
 	}
-	if m.quota != nil {
+	if m.quota != nil && len(m.quota.waitingTier) > 0 {
+		if sessions == nil {
+			sessions = m.sessions()
+		}
 		// Parent histories may finish after the child. Retry only unresolved inheritance;
 		// never replace an explicitly logged service tier with the parent's current setting.
 		for id, pending := range m.quota.waitingTier {
@@ -369,7 +438,7 @@ func (m *liveMonitor) collectQuota(files []*liveFile) {
 				}
 				continue
 			}
-			record := m.quota.records[id]
+			record := *m.quota.records[id]
 			if record.Usage != nil && record.Usage.ServiceTierSource != "logged" {
 				copy := *record.Usage
 				copy.ServiceTier = tier

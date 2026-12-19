@@ -2,6 +2,7 @@ package codextps
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"io/fs"
 	"os"
@@ -20,7 +21,7 @@ type liveFile struct {
 	archived     bool
 	offset, size int64
 	line         int
-	pending      []byte
+	pendingBytes int
 	dropping     bool
 	info         os.FileInfo
 	checkpoint   []byte
@@ -59,7 +60,54 @@ func (f *liveFile) setLocation(path string, archived bool) {
 	}
 }
 
-func (f *liveFile) read() error {
+// One poller owns both buffers. A partial line is tracked by its length in
+// the file, so neither a huge tool result nor an incomplete write pins a
+// growing buffer to each session.
+type liveReadBuffers struct {
+	block []byte
+	split []byte
+}
+
+func (b *liveReadBuffers) chunk(n int64) []byte {
+	if int64(cap(b.block)) < n {
+		size := 1 << 20
+		if n > int64(size) {
+			size = liveReadBudget
+		}
+		b.block = make([]byte, size)
+	}
+	return b.block[:n]
+}
+
+// The caller has already found both boundaries and applied the line limit.
+// Contiguous rows borrow the block. For a cross-block row, fetch only the
+// missing prefix or suffix once, using the same bounded scratch space.
+func (b *liveReadBuffers) lineAt(file *os.File, block []byte, base, start, end int64) ([]byte, error) {
+	blockEnd := base + int64(len(block))
+	if start >= base && end <= blockEnd {
+		return block[start-base : end-base], nil
+	}
+	n := end - start
+	if int64(cap(b.split)) < n {
+		b.split = make([]byte, min(int64(liveMaxLine), max(n, 64<<10, int64(cap(b.split)*2))))
+	}
+	row := b.split[:n]
+	lo, hi := max(base, start), min(blockEnd, end)
+	if lo > start {
+		if _, err := file.ReadAt(row[:lo-start], start); err != nil {
+			return nil, err
+		}
+	}
+	copy(row[lo-start:hi-start], block[lo-base:hi-base])
+	if hi < end {
+		if _, err := file.ReadAt(row[hi-start:], hi); err != nil {
+			return nil, err
+		}
+	}
+	return row, nil
+}
+
+func (f *liveFile) read(buffers *liveReadBuffers, staged *[]liveLogEntry) error {
 	now := time.Now()
 	info, err := os.Stat(f.path)
 	if err != nil {
@@ -67,7 +115,7 @@ func (f *liveFile) read() error {
 	}
 	// Continue checking size/mtime at the normal live interval. Unchanged files
 	// only need the stronger content checkpoint periodically, not twice a second.
-	if f.initialized && f.info != nil && f.offset == info.Size() && f.size == info.Size() && f.modified.Equal(info.ModTime()) && os.SameFile(f.info, info) && now.Sub(f.verifiedAt) < 5*time.Second {
+	if f.initialized && f.info != nil && f.offset == info.Size() && f.size == info.Size() && f.modified.Equal(info.ModTime()) && now.Sub(f.verifiedAt) < 5*time.Second && os.SameFile(f.info, info) {
 		return nil
 	}
 	file, err := os.Open(f.path)
@@ -99,7 +147,7 @@ func (f *liveFile) read() error {
 	}
 	f.info, f.size, f.modified = info, info.Size(), info.ModTime()
 	if !f.initialized {
-		if err := f.initialize(file, info); err != nil {
+		if err := f.initialize(file, info, buffers); err != nil {
 			return err
 		}
 	}
@@ -110,46 +158,51 @@ func (f *liveFile) read() error {
 	if _, err = file.Seek(f.offset, io.SeekStart); err != nil {
 		return err
 	}
-	buffer := make([]byte, 256*1024)
-	remaining := int64(liveReadBudget)
+	consume := func(entry liveLogEntry) {
+		if staged != nil {
+			*staged = append(*staged, entry)
+		} else {
+			f.session.consume(entry)
+		}
+	}
+	remaining := min(int64(liveReadBudget), f.size-f.offset)
 	for remaining > 0 {
-		readSize := min(int64(len(buffer)), remaining)
-		n, readErr := file.Read(buffer[:readSize])
-		f.offset += int64(n)
-		remaining -= int64(n)
-		chunk := buffer[:n]
-		for len(chunk) > 0 {
-			end := bytes.IndexByte(chunk, '\n')
-			take := len(chunk)
+		buffer := buffers.chunk(remaining)
+		n, readErr := file.Read(buffer)
+		block := buffer[:n]
+		for pos := 0; pos < n; {
+			end := bytes.IndexByte(block[pos:], '\n')
+			take := n - pos
 			if end >= 0 {
 				take = end + 1
 			}
-			if !f.dropping {
-				if len(f.pending)+take > liveMaxLine {
-					f.pending = nil
-					f.dropping = true
-					f.session.warn("存在超过 16 MiB 的日志行，已跳过该行以限制内存占用")
-				} else {
-					f.pending = append(f.pending, chunk[:take]...)
-				}
+			if !f.dropping && f.pendingBytes+take > liveMaxLine {
+				f.pendingBytes = 0
+				f.dropping = true
+				consume(liveLogEntry{warning: "存在超过 16 MiB 的日志行，已跳过该行以限制内存占用"})
 			}
-			chunk = chunk[take:]
-			if end >= 0 {
-				f.line++
+			if end < 0 {
 				if !f.dropping {
-					line := bytes.TrimSpace(f.pending)
-					if len(line) > 0 {
-						f.session.consume(line, f.line)
-					}
+					f.pendingBytes += take
 				}
-				if cap(f.pending) > 1024*1024 {
-					f.pending = nil
-				} else {
-					f.pending = f.pending[:0]
-				}
-				f.dropping = false
+				break
 			}
+			if !f.dropping {
+				start := f.offset + int64(pos)
+				raw, err := buffers.lineAt(file, block, f.offset, start-int64(f.pendingBytes), start+int64(end))
+				if err != nil {
+					return err
+				}
+				if line := bytes.TrimSpace(raw); len(line) > 0 {
+					consume(decodeLiveEntry(line, f.line+1))
+				}
+			}
+			f.line++
+			f.pendingBytes, f.dropping = 0, false
+			pos += take
 		}
+		f.offset += int64(n)
+		remaining -= int64(n)
 		if readErr != nil {
 			if readErr != io.EOF {
 				return readErr
@@ -175,12 +228,14 @@ type liveMonitor struct {
 	showArchived         bool
 	interval             time.Duration
 	files                map[string]*liveFile
+	readBuffers          liveReadBuffers
 	errors               []string
 	updated              time.Time
 	discovered           time.Time
 	trendSince           time.Time
 	trendViews           map[string]liveTrendRequest
 	quota                *liveQuotaHistory
+	quotaIndex           liveQuotaIndex
 	names                liveSessionNames
 	timingReader         *liveTimingReader
 	timings              liveTimingIndex
@@ -196,6 +251,8 @@ type liveMonitor struct {
 	familyViews          map[string]liveFamilyRequest
 	familyReady          bool
 	changeEpoch          string
+	changePaths          []string
+	turnRevision         uint64
 	sessionViews         map[string]liveSessionCacheEntry
 }
 
@@ -210,17 +267,22 @@ func (m *liveMonitor) discover(now time.Time) {
 		archived bool
 	}
 	seen := map[string]discoveredFile{}
-	familySeen := map[string]bool{}
+	previousFamily := m.familyFiles
+	family := make(map[string]liveFamilyFile)
+	var failures []string
 	scanFamily := m.hasActiveFamilyViews(now)
 	known := map[string][]*liveFile{}
 	for _, f := range m.files {
 		id := liveID(f.path)
 		known[id] = append(known[id], f)
 	}
+	// The sole poller owns the file list. Walk the disk and read family
+	// metadata privately, keeping the last complete snapshot available.
 	cutoff := now.AddDate(0, 0, -m.days)
 	if !m.trendSince.IsZero() && m.trendSince.Before(cutoff) {
 		cutoff = m.trendSince
 	}
+	m.mu.Unlock()
 	for _, root := range roots {
 		path := filepath.Join(m.home, root)
 		if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -228,7 +290,7 @@ func (m *liveMonitor) discover(now time.Time) {
 		}
 		err := filepath.WalkDir(path, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
-				m.addError("无法读取日志目录: " + path + " (" + err.Error() + ")")
+				failures = append(failures, "无法读取日志目录: "+path+" ("+err.Error()+")")
 				if entry != nil && entry.IsDir() {
 					return fs.SkipDir
 				}
@@ -242,13 +304,12 @@ func (m *liveMonitor) discover(now time.Time) {
 				return nil
 			}
 			if scanFamily {
-				familySeen[path] = true
-				meta, exists := m.familyFiles[path]
+				meta, exists := previousFamily[path]
 				if !exists || meta.Info.Size() != info.Size() || !meta.Info.ModTime().Equal(info.ModTime()) || !os.SameFile(meta.Info, info) {
 					meta = readLiveFamilyFile(path, info, root == "archived_sessions")
 				}
 				meta.Info, meta.Archived = info, root == "archived_sessions"
-				m.familyFiles[path] = meta
+				family[path] = meta
 			}
 			if m.days > 0 && info.ModTime().Before(cutoff) && len(known[liveID(path)]) == 0 {
 				return nil
@@ -257,15 +318,16 @@ func (m *liveMonitor) discover(now time.Time) {
 			return nil
 		})
 		if err != nil {
-			m.addError(err.Error())
+			failures = append(failures, err.Error())
 		}
 	}
+	_, homeErr := os.Stat(m.home)
+	m.mu.Lock()
+	for _, failure := range failures {
+		m.addError(failure)
+	}
 	if scanFamily {
-		for path := range m.familyFiles {
-			if !familySeen[path] {
-				delete(m.familyFiles, path)
-			}
-		}
+		m.familyFiles = family
 		parents := m.familyParents(m.sessions())
 		wanted := map[string]bool{}
 		for id, request := range m.familyViews {
@@ -283,6 +345,7 @@ func (m *liveMonitor) discover(now time.Time) {
 		}
 		m.familyReady = true
 	}
+	m.changePaths = nil
 	for path, found := range seen {
 		f := m.files[path]
 		if f == nil {
@@ -308,10 +371,14 @@ func (m *liveMonitor) discover(now time.Time) {
 			delete(m.files, path)
 		}
 	}
-	if _, err := os.Stat(m.home); err != nil {
+	if homeErr != nil {
 		m.addError("Codex 日志目录不可用: " + m.home)
 	}
 	m.discovered = now
+	// A request arriving during the walk may have widened its scope.
+	if (!scanFamily && m.hasActiveFamilyViews(time.Now())) || (m.days > 0 && !m.trendSince.IsZero() && m.trendSince.Before(cutoff)) {
+		m.discovered = time.Time{}
+	}
 }
 func (m *liveMonitor) addError(s string) {
 	for _, old := range m.errors {
@@ -323,7 +390,53 @@ func (m *liveMonitor) addError(s string) {
 		m.errors = append(m.errors, s)
 	}
 }
-func (m *liveMonitor) poll() {
+
+// Catch up between normal poll ticks. Only the current lagging file is
+// touched, and the next live poll takes priority over another history chunk.
+// A short proportional pause bounds sustained single-core contention.
+func (m *liveMonitor) runPoller(ctx context.Context) {
+	ticker := time.NewTicker(m.interval)
+	defer ticker.Stop()
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+	queue := m.poll()
+	delay := 8 * time.Millisecond
+	for {
+		var resume <-chan time.Time
+		if len(queue) > 0 {
+			timer.Reset(delay)
+			resume = timer.C
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			timer.Stop()
+			queue = m.poll()
+			delay = 8 * time.Millisecond
+		case <-resume:
+			file := queue[0]
+			queue = queue[1:]
+			start := time.Now()
+			err := m.readLatest(file)
+			m.mu.Lock()
+			if err != nil {
+				m.addError("无法读取 " + filepath.Base(file.path) + ": " + err.Error())
+			} else {
+				m.collectQuota([]*liveFile{file})
+				m.updated = time.Now()
+				if file.offset < file.size || file.backfill != nil {
+					queue = append(queue, file)
+				}
+			}
+			m.mu.Unlock()
+			delay = max(8*time.Millisecond, time.Since(start)/2)
+		}
+	}
+}
+
+func (m *liveMonitor) poll() []*liveFile {
 	m.mu.Lock()
 	now := time.Now()
 	m.errors = []string{}
@@ -348,12 +461,19 @@ func (m *liveMonitor) poll() {
 		return files[i].modified.After(files[j].modified)
 	})
 	m.mu.Unlock()
+	var queue []*liveFile
 	for _, f := range files {
-		m.mu.Lock()
-		if err := f.readLatest(); err != nil {
+		if err := m.readLatest(f); err != nil {
+			m.mu.Lock()
 			m.addError("无法读取 " + filepath.Base(f.path) + ": " + err.Error())
+			m.mu.Unlock()
+			continue
 		}
-		m.mu.Unlock()
+		m.mu.RLock()
+		if f.offset < f.size || f.backfill != nil {
+			queue = append(queue, f)
+		}
+		m.mu.RUnlock()
 	}
 	m.mu.Lock()
 	m.collectQuota(files)
@@ -361,6 +481,7 @@ func (m *liveMonitor) poll() {
 	m.mu.Unlock()
 	m.pollTiming(time.Now())
 	m.pollCapture(time.Now())
+	return queue
 }
 
 // A duplicate/moved rollout represents the same conversation, never additive usage.
@@ -435,7 +556,7 @@ func sessionView(f *liveFile, now time.Time, window int) liveSessionView {
 			break
 		}
 	}
-	v := liveSessionView{ID: s.ID, Title: s.Title, CWD: s.CWD, Model: s.model, Effort: s.effort, ParentID: s.ParentID, Status: status, UpdatedAt: s.UpdatedAt, Turns: len(s.Turns) - start, TotalTurns: len(s.Turns), Window: window, Metrics: metrics, TPS: metrics.rates(), Warnings: s.Warnings, Indexing: f.offset < f.size, PendingLine: len(f.pending) > 0 || f.dropping, LatestResponse: latest}
+	v := liveSessionView{ID: s.ID, Title: s.Title, CWD: s.CWD, Model: s.model, Effort: s.effort, ParentID: s.ParentID, Status: status, UpdatedAt: s.UpdatedAt, Turns: len(s.Turns) - start, TotalTurns: len(s.Turns), Window: window, Metrics: metrics, TPS: metrics.rates(), Warnings: s.Warnings, Indexing: f.offset < f.size, PendingLine: f.pendingBytes > 0 || f.dropping, LatestResponse: latest}
 	v.CreatedAt, v.LastResponseAt = s.CreatedAt, s.LastResponseAt
 	v.Archived = f.archived
 	v.TotalKnown = !f.hasEarlier
@@ -519,10 +640,11 @@ func (m *liveMonitor) snapshot(window int, policies ...liveQuotaRules) liveSnaps
 
 type liveTurnView struct {
 	*liveTurn
-	TPS      liveRates       `json:"tps"`
-	Position int             `json:"position"`
-	Credits  liveCreditUsage `json:"credits"`
-	TTFT     *liveFirstToken `json:"ttft,omitempty"`
+	ResponseRevision string          `json:"response_revision"`
+	TPS              liveRates       `json:"tps"`
+	Position         int             `json:"position"`
+	Credits          liveCreditUsage `json:"credits"`
+	TTFT             *liveFirstToken `json:"ttft,omitempty"`
 }
 type liveDetail struct {
 	Session     liveSessionView  `json:"session"`
@@ -545,6 +667,10 @@ func (m *liveMonitor) detail(id string, offset, limit, window int, policies ...l
 	start := windowStart(s, window)
 	rules := m.withTierFallbacks(creditRules(policies))
 	out := liveDetail{Session: m.cachedSessionView(f, time.Now(), window, sessions, rules, liveCreditCacheKey(rules)), Turns: []liveTurnView{}, Total: len(s.Turns) - start, Offset: offset, CreditRules: creditPolicy(rules)}
+	var inherited liveViewTierStamp
+	if s.ParentID != "" {
+		inherited = viewTierStamp(s, sessions)
+	}
 	for i := len(s.Turns) - 1 - offset; i >= start && len(out.Turns) < limit; i-- {
 		copy := *s.Turns[i]
 		copy.Metrics = m.timedTurn(s, s.Turns[i])
@@ -569,11 +695,18 @@ func (m *liveMonitor) detail(id string, offset, limit, window int, policies ...l
 			m.enrichTiming(s, s.Turns[i], &response)
 			first = response.TTFT
 		}
-		out.Turns = append(out.Turns, liveTurnView{liveTurn: &copy, TPS: copy.Metrics.rates(), Position: len(s.Turns) - i, Credits: turnCredits(s, s.Turns[i], sessions, rules), TTFT: first})
+		revision := liveChangeHash(m.changeEpoch, s.Turns[i].timing.revision, inherited)
+		out.Turns = append(out.Turns, liveTurnView{liveTurn: &copy, ResponseRevision: revision, TPS: copy.Metrics.rates(), Position: len(s.Turns) - i, Credits: turnCredits(s, s.Turns[i], sessions, rules), TTFT: first})
 	}
 	return out, true
 }
 func (m *liveMonitor) responses(id, turnID string, policies ...liveQuotaRules) ([]liveResponse, bool) {
+	return m.responsePage(id, turnID, 0, 0, policies...)
+}
+
+// End is the inclusive forward response number, zero means latest. Keep
+// chronological order and the full unpaged result for existing API clients.
+func (m *liveMonitor) responsePage(id, turnID string, end, limit int, policies ...liveQuotaRules) ([]liveResponse, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	sessions := m.sessions()
@@ -585,7 +718,14 @@ func (m *liveMonitor) responses(id, turnID string, policies ...liveQuotaRules) (
 	if t == nil {
 		return nil, false
 	}
-	rows := append([]liveResponse{}, t.Responses...)
+	if end <= 0 || end > len(t.Responses) {
+		end = len(t.Responses)
+	}
+	start := 0
+	if limit > 0 {
+		start = max(0, end-limit)
+	}
+	rows := append([]liveResponse{}, t.Responses[start:end]...)
 	rules := m.withTierFallbacks(creditRules(policies))
 	for i := range rows {
 		m.enrichTiming(f.session, t, &rows[i])

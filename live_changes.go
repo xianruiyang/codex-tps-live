@@ -1,7 +1,6 @@
 package codextps
 
 import (
-	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"sort"
@@ -22,7 +21,7 @@ type liveViewFileStamp struct {
 }
 
 func viewFileStamp(f *liveFile) liveViewFileStamp {
-	return liveViewFileStamp{f.session, f.offset, f.size, f.modified.UnixNano(), f.loadedSince, f.loadedWindow, len(f.pending), f.initialized, f.hasEarlier, f.backfill != nil, f.archived, f.dropping}
+	return liveViewFileStamp{f.session, f.offset, f.size, f.modified.UnixNano(), f.loadedSince, f.loadedWindow, f.pendingBytes, f.initialized, f.hasEarlier, f.backfill != nil, f.archived, f.dropping}
 }
 
 type liveViewTierStamp struct {
@@ -44,9 +43,10 @@ type liveSessionCacheKey struct {
 	Tier                          liveViewTierStamp
 	Name                          liveSessionName
 	Timing                        uint64
-	Orphan                        string
+	Orphan                        liveOrphanStamp
 	Window                        int
-	Policy                        string
+	Policy                        livePricingKey
+	TimingError                   string
 	Pending, Unavailable, History bool
 }
 
@@ -55,9 +55,20 @@ type liveSessionCacheEntry struct {
 	View liveSessionView
 }
 
-func liveCreditCacheKey(rules liveQuotaRules) string {
-	data, _ := json.Marshal(rules)
-	return string(data)
+// The rate table is compiled into the server and fallback profiles are
+// immutable for the lifetime of the monitor. Documentation is not a price.
+type livePricingKey struct {
+	Policy        liveCreditPolicy
+	FirstFallback *liveTierFallback
+	FallbackCount int
+}
+
+func liveCreditCacheKey(rules liveQuotaRules) livePricingKey {
+	key := livePricingKey{Policy: creditPolicy(rules), FallbackCount: len(rules.TierFallbacks)}
+	if key.FallbackCount > 0 {
+		key.FirstFallback = &rules.TierFallbacks[0]
+	}
+	return key
 }
 
 func sessionRate30(s *liveSession, now time.Time, window int) liveTokens {
@@ -75,11 +86,11 @@ func sessionRate30(s *liveSession, now time.Time, window int) liveTokens {
 	return tokens
 }
 
-func (m *liveMonitor) cachedSessionView(f *liveFile, now time.Time, window int, sessions map[string]*liveFile, rules liveQuotaRules, policy string) liveSessionView {
+func (m *liveMonitor) cachedSessionView(f *liveFile, now time.Time, window int, sessions map[string]*liveFile, rules liveQuotaRules, policy livePricingKey) liveSessionView {
 	if m.sessionViews == nil {
 		m.sessionViews = map[string]liveSessionCacheEntry{}
 	}
-	key := liveSessionCacheKey{File: viewFileStamp(f), Tier: viewTierStamp(f.session, sessions), Name: m.names.entries[f.session.ID], Timing: m.timings.threadRevisions[f.session.ID], Orphan: m.timings.orphanStampBefore(f.session.UpdatedAt), Window: window, Policy: policy, Pending: m.timings.pending, Unavailable: m.timings.unavailable, History: f.historyPending(window)}
+	key := liveSessionCacheKey{File: viewFileStamp(f), Tier: viewTierStamp(f.session, sessions), Name: m.names.entries[f.session.ID], Timing: m.timings.threadRevisions[f.session.ID], Orphan: m.timings.orphanStampBefore(f.session.UpdatedAt), Window: window, Policy: policy, Pending: m.timings.pending, Unavailable: m.timings.unavailable, History: f.historyPending(window), TimingError: m.timingError}
 	entry, exists := m.sessionViews[f.session.ID]
 	if !exists || entry.Key != key {
 		entry = liveSessionCacheEntry{Key: key, View: m.namedSessionView(f, now, window, sessions, rules)}
@@ -92,12 +103,13 @@ func (m *liveMonitor) cachedSessionView(f *liveFile, now time.Time, window int, 
 }
 
 type liveChanges struct {
-	Sessions string            `json:"sessions_revision"`
-	Session  string            `json:"session_revision"`
-	Timing   string            `json:"timing_revision"`
-	Quota    string            `json:"quota_revision"`
-	Time     time.Time         `json:"server_time"`
-	Capture  liveCaptureStatus `json:"capture_status"`
+	ViewExpired bool              `json:"view_expired,omitempty"`
+	Sessions    string            `json:"sessions_revision"`
+	Session     string            `json:"session_revision"`
+	Timing      string            `json:"timing_revision"`
+	Quota       string            `json:"quota_revision"`
+	Time        time.Time         `json:"server_time"`
+	Capture     liveCaptureStatus `json:"capture_status"`
 }
 
 func liveChangeHash(values ...any) string {
@@ -108,7 +120,7 @@ func liveChangeHash(values ...any) string {
 	return strconv.FormatUint(h.Sum64(), 36)
 }
 
-func (m *liveMonitor) changes(id, page, view string) liveChanges {
+func (m *liveMonitor) changes(id, page, view string, quotaOnly bool) liveChanges {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
@@ -117,6 +129,9 @@ func (m *liveMonitor) changes(id, page, view string) liveChanges {
 	}
 	// Lightweight polling keeps a visible chart's existing history lease alive.
 	// A new or changed range still registers through its normal data endpoint.
+	viewExpired := false
+	since := m.trendSince
+	var calcFrom time.Time
 	if view != "" && (page == "trends" || page == "quota") {
 		key := view
 		if page == "quota" {
@@ -125,20 +140,61 @@ func (m *liveMonitor) changes(id, page, view string) liveChanges {
 		if request, exists := m.trendViews[key]; exists {
 			request.seen = now
 			m.trendViews[key] = request
+			since = request.from
+			calcFrom = request.calcFrom
+		} else {
+			viewExpired = true
 		}
 	}
-	paths := make([]string, 0, len(m.files))
-	for path := range m.files {
-		paths = append(paths, path)
+	pending, calcPending := 0, 0
+	for _, f := range m.files {
+		reading := !f.initialized || f.offset < f.size
+		if reading || f.rangeMissing(since) {
+			pending++
+		}
+		if !calcFrom.IsZero() && (reading || f.rangeMissing(calcFrom)) {
+			calcPending++
+		}
 	}
-	sort.Strings(paths)
+	quota := liveChangeHash(m.changeEpoch, pending, calcPending, m.discovered.IsZero())
+	if m.quota != nil {
+		m.quota.advanceClock(now.Unix())
+		quota = liveChangeHash(quota, m.quota.revision, m.quota.clockRevision, len(m.quota.records), len(m.quota.waitingTier), m.quota.errorText)
+	}
+	out := liveChanges{ViewExpired: viewExpired, Session: "missing", Quota: quota, Time: now}
+	if quotaOnly {
+		return out
+	}
+	out.Capture = m.captureStatus
+	paths := m.changePaths
+	if len(paths) != len(m.files) {
+		paths = make([]string, 0, len(m.files))
+		for path := range m.files {
+			paths = append(paths, path)
+		}
+		sort.Strings(paths)
+		m.changePaths = paths
+	}
 	h := fnv.New64a()
-	pending := 0
+	var selected map[string]*liveFile
+	var lastEvidence time.Time
+	if page == "trends" {
+		selected = m.sessions()
+	}
 	for _, path := range paths {
 		f := m.files[path]
-		fmt.Fprintf(h, "%s\x00%v\x00", path, viewFileStamp(f))
-		if !f.initialized || f.offset < f.size || f.rangeMissing(m.trendSince) {
-			pending++
+		if page == "trends" {
+			// A tool message can be megabytes long without adding any points.
+			// Refresh only for responses, metadata, protocol evidence or load state.
+			s := f.session
+			if selected[s.ID] == f {
+				thread := m.timings.threads[s.ID]
+				count := sort.Search(len(thread), func(i int) bool { return thread[i].at.After(s.UpdatedAt) })
+				fmt.Fprintf(h, "%s\x00%p/%d/%d/%d\x00", path, s, s.trendRevision, m.timings.threadRevisions[s.ID], count)
+				lastEvidence = maxTime(lastEvidence, s.UpdatedAt)
+			}
+		} else {
+			fmt.Fprintf(h, "%s\x00%v\x00", path, viewFileStamp(f))
 		}
 	}
 	var nameSize, nameModified int64
@@ -146,42 +202,48 @@ func (m *liveMonitor) changes(id, page, view string) liveChanges {
 		nameSize, nameModified = m.names.info.Size(), m.names.info.ModTime().UnixNano()
 	}
 	base := liveChangeHash(m.changeEpoch, h.Sum64(), m.names.revision, nameSize, nameModified, strings.Join(m.errors, "\n"), m.discovered.IsZero())
-	timing := liveChangeHash(base, m.timings.revision, m.timings.pending, m.timings.unavailable)
-	out := liveChanges{Sessions: timing, Session: "missing", Timing: timing, Quota: liveChangeHash(m.changeEpoch, pending, m.discovered.IsZero()), Time: now, Capture: m.captureStatus}
-	if m.quota != nil {
-		m.quota.advanceClock(now.Unix())
-		out.Quota = liveChangeHash(m.changeEpoch, m.quota.revision, m.quota.clockRevision, len(m.quota.records), len(m.quota.waitingTier), m.quota.errorText, pending, m.discovered.IsZero())
+	timing := liveChangeHash(base, m.timings.revision, m.timings.pending, m.timings.unavailable, m.timingError)
+	out.Sessions, out.Timing = timing, timing
+	if page == "trends" {
+		out.Timing = liveChangeHash(base, len(paths), pending, m.timings.orphanStampBefore(lastEvidence), m.timings.pending, m.timings.unavailable, m.timingError)
+	}
+	if id == "" {
+		return out
 	}
 	sessions := m.sessions()
 	if f := sessions[id]; f != nil {
 		// Rate-window crossings are changes; wall-clock polling itself is not.
 		rate := sessionRate30(f.session, now, len(f.session.Turns))
-		out.Session = liveChangeHash(m.changeEpoch, viewFileStamp(f), viewTierStamp(f.session, sessions), m.names.entries[id], m.timings.threadRevisions[id], m.timings.orphanStampBefore(f.session.UpdatedAt), m.timings.pending, m.timings.unavailable, rate)
+		out.Session = liveChangeHash(m.changeEpoch, viewFileStamp(f), viewTierStamp(f.session, sessions), m.names.entries[id], m.timings.threadRevisions[id], m.timings.orphanStampBefore(f.session.UpdatedAt), m.timings.pending, m.timings.unavailable, m.timingError, rate)
 	}
 	return out
 }
 
-// A new unscoped header after a conversation's last log event cannot change any
-// of its recorded responses. Historical inserts and corrected observations can.
-func (x *liveTimingIndex) orphanStampBefore(cutoff time.Time) string {
-	parts := make([]string, 0, len(x.headers))
-	for process, group := range x.headers {
-		count := sort.Search(len(group), func(i int) bool { return group[i].at.After(cutoff) })
-		if count > 0 {
-			parts = append(parts, process+":"+strconv.Itoa(count))
-		}
+// Unscoped headers are append-only per process. A count across processes
+// changes for every insertion before the cutoff, regardless of arrival order.
+// In-place replacements have their own revision.
+type liveOrphanStamp struct {
+	Count       int
+	Corrections uint64
+}
+
+func (x *liveTimingIndex) orphanStampBefore(cutoff time.Time) liveOrphanStamp {
+	stamp := liveOrphanStamp{Corrections: x.orphanCorrections}
+	for _, group := range x.headers {
+		stamp.Count += sort.Search(len(group), func(i int) bool { return group[i].at.After(cutoff) })
 	}
-	sort.Strings(parts)
-	return liveChangeHash(x.orphanCorrections, parts)
+	return stamp
 }
 
 // Preserve the full public snapshot by default. The sidebar explicitly requests
 // only the response fields it displays, avoiding an unused response/metrics dump.
 type liveSidebarResponse struct {
-	TPS             liveRates `json:"tps"`
-	Transport       string    `json:"transport"`
-	TransportSource string    `json:"transport_source"`
-	TransportNote   string    `json:"transport_note"`
+	TPS               liveRates `json:"tps"`
+	Transport         string    `json:"transport"`
+	TransportSource   string    `json:"transport_source"`
+	TransportFallback bool      `json:"transport_fallback"`
+	TransportInferred bool      `json:"transport_inferred"`
+	TransportNote     string    `json:"transport_note"`
 }
 
 type liveSidebarMetrics struct {
@@ -200,7 +262,7 @@ func compactLiveSnapshot(snapshot liveSnapshot) any {
 	for _, view := range snapshot.Sessions {
 		row := liveSidebarSession{liveSessionView: view, Metrics: liveSidebarMetrics{Tokens: view.Metrics.Tokens, Transports: view.Metrics.Transports}}
 		if r := view.LatestResponse; r != nil {
-			row.LatestResponse = &liveSidebarResponse{TPS: r.TPS, Transport: r.Transport, TransportSource: r.TransportSource, TransportNote: r.TransportNote}
+			row.LatestResponse = &liveSidebarResponse{TPS: r.TPS, Transport: r.Transport, TransportSource: r.TransportSource, TransportNote: r.TransportNote, TransportFallback: r.TransportFallback, TransportInferred: r.TransportInferred}
 		}
 		rows = append(rows, row)
 	}

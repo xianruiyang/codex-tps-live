@@ -3,7 +3,6 @@ package codextps
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"os"
 	"time"
 )
@@ -27,10 +26,14 @@ func locateLiveTail(file *os.File, size int64, window int) (liveTailSeed, error)
 }
 
 func locateLiveTailSince(file *os.File, size int64, window int, since time.Time) (liveTailSeed, error) {
+	var buffers liveReadBuffers
+	return buffers.locateTail(file, size, window, since)
+}
+
+func (buffers *liveReadBuffers) locateTail(file *os.File, size int64, window int, since time.Time) (liveTailSeed, error) {
 	seed := liveTailSeed{}
 	position := size
-	carry := []byte{}
-	discardTail := true // final JSONL fragment must wait for its newline
+	lineEnd := int64(-1) // Ignore the final fragment until its newline is written.
 	seen := map[string]bool{}
 	selected := false
 	visit := func(line []byte, offset int64) bool {
@@ -112,37 +115,58 @@ func locateLiveTailSince(file *os.File, size int64, window int, since time.Time)
 		}
 		return false
 	}
+	const blockSize = 1024 * 1024
+	buffer := buffers.chunk(min(size, int64(blockSize)))
+	var boundaries []int
 	for position > 0 {
-		length := min(position, int64(1024*1024))
+		length := min(position, int64(blockSize))
 		base := position - length
-		block := make([]byte, length)
-		if _, err := file.ReadAt(block, base); err != nil && err != io.EOF {
+		block := buffer[:length]
+		if _, err := file.ReadAt(block, base); err != nil {
 			return seed, err
 		}
-		data := append(block, carry...)
-		parts := bytes.Split(data, []byte{'\n'})
-		skipLast := discardTail
-		if len(parts) > 1 {
-			discardTail = false
+		// Track absolute line boundaries. Never copy a growing remainder when
+		// walking backwards through a multi-megabyte tool result.
+		boundaries = boundaries[:0]
+		for pos := 0; pos < len(block); {
+			n := bytes.IndexByte(block[pos:], '\n')
+			if n < 0 {
+				break
+			}
+			pos += n + 1
+			boundaries = append(boundaries, pos)
 		}
-		end := len(data)
-		for i := len(parts) - 1; i >= 1; i-- {
-			start := end - len(parts[i])
-			end = start - 1
-			if skipLast && i == len(parts)-1 {
+		for i := len(boundaries) - 1; i >= 0; i-- {
+			start := base + int64(boundaries[i])
+			end := lineEnd
+			lineEnd = start - 1
+			if end < 0 {
+				if size-start > liveMaxLine {
+					seed.oversized = true
+				}
 				continue
 			}
-			if len(parts[i]) > liveMaxLine {
+			if end-start > liveMaxLine {
 				seed.oversized = true
 				continue
 			}
-			if visit(parts[i], base+int64(start)) {
+			line, err := buffers.lineAt(file, block, base, start, end)
+			if err != nil {
+				return seed, err
+			}
+			if visit(line, start) {
 				return seed, nil
 			}
 		}
 		if base == 0 {
-			if !discardTail {
-				visit(parts[0], 0)
+			if lineEnd > liveMaxLine || (lineEnd < 0 && size > liveMaxLine) {
+				seed.oversized = true
+			} else if lineEnd >= 0 {
+				line, err := buffers.lineAt(file, block, base, 0, lineEnd)
+				if err != nil {
+					return seed, err
+				}
+				visit(line, 0)
 			}
 			// No earlier checkpoint: full replay preserves legacy/unassigned records.
 			seed.start = 0
@@ -151,23 +175,16 @@ func locateLiveTailSince(file *os.File, size int64, window int, since time.Time)
 			seed.hasServiceTier = false
 			return seed, nil
 		}
-		if len(parts[0]) > liveMaxLine {
-			seed.oversized = true
-			carry = nil
-			discardTail = true
-		} else {
-			carry = append([]byte{}, parts[0]...)
-		}
 		position = base
 	}
 	return seed, nil
 }
 
-func (f *liveFile) initialize(file *os.File, info os.FileInfo) error {
+func (f *liveFile) initialize(file *os.File, info os.FileInfo, buffers *liveReadBuffers) error {
 	seed := liveTailSeed{}
 	if f.wantedTurns != liveFamilyAllTurns {
 		var err error
-		seed, err = locateLiveTailSince(file, info.Size(), f.wantedTurns, f.wantedSince)
+		seed, err = buffers.locateTail(file, info.Size(), f.wantedTurns, f.wantedSince)
 		if err != nil {
 			return err
 		}
@@ -178,7 +195,7 @@ func (f *liveFile) initialize(file *os.File, info os.FileInfo) error {
 	f.loadedSince = f.wantedSince
 	if seed.start > 0 {
 		// Only bootstrap metadata from the head; do not count older head responses.
-		head := make([]byte, min(info.Size(), int64(256*1024)))
+		head := buffers.chunk(min(info.Size(), int64(256*1024)))
 		n, _ := file.ReadAt(head, 0)
 		for _, line := range bytes.SplitAfter(head[:n], []byte{'\n'}) {
 			if len(line) == 0 || line[len(line)-1] != '\n' {
@@ -191,7 +208,7 @@ func (f *liveFile) initialize(file *os.File, info os.FileInfo) error {
 			p, _ := row["payload"].(map[string]any)
 			kind := textField(row, "type")
 			if kind == "session_meta" {
-				f.session.consume(line, 1)
+				f.session.consume(decodeLiveEntry(line, 1))
 			}
 			if (kind == "event_msg" && textField(p, "type") == "user_message") || (kind == "response_item" && textField(p, "role") == "user") {
 				f.session.setTitle(p)
@@ -253,8 +270,32 @@ func (f *liveFile) rangeMissing(since time.Time) bool {
 func (f *liveFile) historyPending(window int) bool {
 	return f.hasEarlier && len(f.session.Turns) < window && (f.backfill != nil || window > f.loadedWindow)
 }
-func (f *liveFile) readLatest() error {
-	if err := f.read(); err != nil {
+
+// Only the poller advances file cursors. Requests can change the desired
+// window while disk I/O and JSON decoding proceed, but see a complete batch.
+func (m *liveMonitor) readLatest(f *liveFile) error {
+	m.mu.RLock()
+	next := *f
+	m.mu.RUnlock()
+	var batch []liveLogEntry
+	var err error
+	if next.initialized {
+		err = next.read(&m.readBuffers, &batch)
+	} else {
+		next.session = newLiveSession(liveID(next.path))
+		err = next.read(&m.readBuffers, nil)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, entry := range batch {
+		next.session.consume(entry)
+	}
+	if next.session == f.session {
+		next.backfill = f.backfill
+	}
+	next.wantedTurns, next.windowTurns, next.familyTurns, next.wantedSince = f.wantedTurns, f.windowTurns, f.familyTurns, f.wantedSince
+	*f = next
+	if err != nil {
 		return err
 	}
 	if f.offset < f.size {
@@ -267,8 +308,16 @@ func (f *liveFile) readLatest() error {
 		f.backfill.wantedTurns = f.wantedTurns
 		f.backfill.wantedSince = f.wantedSince
 	}
-	if f.backfill != nil {
-		if err := f.backfill.read(); err != nil {
+	if backfill := f.backfill; backfill != nil {
+		// Readers only inspect whether a private replay exists. A new range
+		// can cancel it while it is reading; never publish a cancelled replay.
+		m.mu.Unlock()
+		err := backfill.read(&m.readBuffers, nil)
+		m.mu.Lock()
+		if f.backfill != backfill {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 		if f.backfill.offset >= f.backfill.size {

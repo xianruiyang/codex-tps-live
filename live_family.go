@@ -256,7 +256,7 @@ func (m *liveMonitor) family(id string, window int, all bool, rules liveQuotaRul
 				row.Credits.add(turnCredits(s, turn, sessions, rules))
 			}
 			row.Turns = len(s.Turns) - start
-			row.Pending = f.offset < f.size || (all && f.hasEarlier) || (!all && f.historyPending(window)) || len(f.pending) > 0 || f.dropping
+			row.Pending = f.offset < f.size || (all && f.hasEarlier) || (!all && f.historyPending(window)) || f.pendingBytes > 0 || f.dropping
 		}
 		row.TotalTokens = row.Tokens.Input + row.Tokens.Output
 		out.Tokens.add(row.Tokens)

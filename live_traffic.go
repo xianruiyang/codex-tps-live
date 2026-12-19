@@ -395,9 +395,7 @@ func (s *liveTrafficService) poll(ctx context.Context, client *http.Client, cont
 	previous := status.LastSampleAt
 	gap := !previous.IsZero() && (!status.Running || at.Sub(previous) > 5*time.Second)
 	var candidates []liveTrafficCandidate
-	if !previous.IsZero() && !gap {
-		candidates = s.monitor.trafficCandidates(previous, at)
-	}
+	candidatesRead := false
 	owners, lookupErr := liveTrafficOwners(body.Connections)
 	status.ProcessLookupError = lookupErr
 	status.ActiveConnections, status.UnidentifiedConnections = 0, 0
@@ -491,9 +489,13 @@ func (s *liveTrafficService) poll(ctx context.Context, client *http.Client, cont
 			continue
 		}
 		connectionGap := gap || (known && (!old.Connection.Active || at.Sub(old.At) > 5*time.Second))
-		allocation := candidates
-		if connectionGap || next.Connection.Category != "model_candidate" {
-			allocation = nil
+		var allocation []liveTrafficCandidate
+		if !previous.IsZero() && !connectionGap && next.Connection.Category == "model_candidate" {
+			if !candidatesRead {
+				candidates = s.monitor.trafficCandidates(previous, at)
+				candidatesRead = true
+			}
+			allocation = candidates
 		}
 		deltas = append(deltas, splitLiveTraffic(at, id, upload, download, connectionGap, allocation)...)
 	}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 )
@@ -86,24 +87,30 @@ func loggedServiceTierSource(tier string) string {
 
 func (s *liveSession) applyServiceTier(tier string, at time.Time) {
 	s.serviceTier = normalizeServiceTier(tier)
-	s.serviceTiers = append(s.serviceTiers, liveTierSetting{at, s.serviceTier})
+	// Most settings arrive in order. A late one must remain searchable by
+	// effective time, with the last logged setting winning timestamp ties.
+	i := len(s.serviceTiers)
+	if i > 0 && s.serviceTiers[i-1].At.After(at) {
+		i = s.tierUpperBound(at)
+	}
+	s.serviceTiers = append(s.serviceTiers, liveTierSetting{})
+	copy(s.serviceTiers[i+1:], s.serviceTiers[i:])
+	s.serviceTiers[i] = liveTierSetting{at, s.serviceTier}
+}
+
+func (s *liveSession) tierUpperBound(at time.Time) int {
+	return sort.Search(len(s.serviceTiers), func(i int) bool { return s.serviceTiers[i].At.After(at) })
 }
 
 func (s *liveSession) serviceTierAt(at time.Time) (string, bool) {
 	if at.IsZero() {
 		return "", false
 	}
-	var found *liveTierSetting
-	for i := range s.serviceTiers {
-		setting := &s.serviceTiers[i]
-		if !setting.At.After(at) && (found == nil || !setting.At.Before(found.At)) {
-			found = setting
-		}
-	}
-	if found == nil || found.Tier == "" {
+	i := s.tierUpperBound(at)
+	if i == 0 || s.serviceTiers[i-1].Tier == "" {
 		return "", false
 	}
-	return found.Tier, true
+	return s.serviceTiers[i-1].Tier, true
 }
 
 // The root session supplies a preference when the child has no own setting.

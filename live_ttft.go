@@ -224,6 +224,8 @@ type liveTimingIndex struct {
 	revision          uint64
 	orphanCorrections uint64
 	threadRevisions   map[string]uint64
+	threadCorrections map[string]uint64
+	fallbackThreads   map[string]bool
 	events            map[string]liveTimingEvent
 	threads           map[string][]liveTimingEvent
 	headers           map[string][]liveTimingEvent
@@ -242,15 +244,28 @@ func (x *liveTimingIndex) add(events []liveTimingEvent) {
 		x.threads = map[string][]liveTimingEvent{}
 		x.headers = map[string][]liveTimingEvent{}
 		x.threadRevisions = map[string]uint64{}
+		x.threadCorrections = map[string]uint64{}
+		x.fallbackThreads = map[string]bool{}
 	}
 	dirtyThreads, dirtyHeaders := map[string]bool{}, map[string]bool{}
-	remove := func(group []liveTimingEvent, key string) []liveTimingEvent {
-		for i, event := range group {
-			if timingEventKey(event) == key {
-				return append(group[:i], group[i+1:]...)
+	// A retained event and its native copy share their sort key. Update
+	// in place instead of reformatting every earlier event in the thread.
+	replace := func(group []liveTimingEvent, e liveTimingEvent, unordered bool) bool {
+		start := 0
+		if !unordered {
+			start = sort.Search(len(group), func(i int) bool { return !group[i].at.Before(e.at) })
+		}
+		for i := start; i < len(group); i++ {
+			old := &group[i]
+			if !unordered && old.at.After(e.at) {
+				break
+			}
+			if old.id == e.id && old.process == e.process && old.kind == e.kind && old.thread == e.thread && old.at.Equal(e.at) {
+				*old = e
+				return true
 			}
 		}
-		return group
+		return false
 	}
 	appendEvent := func(group []liveTimingEvent, event liveTimingEvent) ([]liveTimingEvent, bool) {
 		unordered := false
@@ -266,6 +281,7 @@ func (x *liveTimingIndex) add(events []liveTimingEvent) {
 		}
 		e.diagnostic = nil
 		key := timingEventKey(e)
+		replaced := false
 		if old, exists := x.events[key]; exists {
 			// Re-reading the retained cache is not new evidence. Prefer a native
 			// observation already seen in this process over its retained copy.
@@ -273,20 +289,29 @@ func (x *liveTimingIndex) add(events []liveTimingEvent) {
 				continue
 			}
 			if old.thread != "" {
-				x.threads[old.thread] = remove(x.threads[old.thread], key)
+				replaced = replace(x.threads[old.thread], e, dirtyThreads[old.thread])
+				x.threadCorrections[old.thread]++
 			}
 			if old.kind == "headers" && old.thread == "" {
-				x.headers[old.process] = remove(x.headers[old.process], key)
+				replaced = replace(x.headers[old.process], e, dirtyHeaders[old.process])
 				x.orphanCorrections++
 			}
 		}
 		x.events[key] = e
 		x.revision++
 		if e.thread != "" {
+			x.threadRevisions[e.thread] = x.revision
+			if e.kind == "http_fallback" {
+				x.fallbackThreads[e.thread] = true
+			}
+		}
+		if replaced {
+			continue
+		}
+		if e.thread != "" {
 			var unordered bool
 			x.threads[e.thread], unordered = appendEvent(x.threads[e.thread], e)
 			dirtyThreads[e.thread] = dirtyThreads[e.thread] || unordered
-			x.threadRevisions[e.thread] = x.revision
 		}
 		if e.kind == "headers" && e.thread == "" {
 			var unordered bool
@@ -314,6 +339,9 @@ func (x *liveTimingIndex) add(events []liveTimingEvent) {
 }
 
 func timingRange(events []liveTimingEvent, start, end time.Time) []liveTimingEvent {
+	if end.Before(start) || len(events) == 0 {
+		return nil
+	}
 	i := sort.Search(len(events), func(i int) bool { return !events[i].at.Before(start) })
 	j := sort.Search(len(events), func(i int) bool { return events[i].at.After(end) })
 	return events[i:j]
@@ -431,8 +459,7 @@ func (r *liveResponse) applyFirstToken() bool {
 	r.TPS.ActualEstimated = r.TTFT.Estimated
 	r.TPS.ActualRange = false
 	r.GenerationMinSeconds, r.GenerationMaxSeconds = r.GenerationSeconds, r.GenerationSeconds
-	r.TPS.ActualMin = ratio(float64(r.Tokens.Output), r.GenerationMaxSeconds)
-	r.TPS.ActualMax = ratio(float64(r.Tokens.Output), r.GenerationMinSeconds)
+	r.TPS.ActualMin, r.TPS.ActualMax = r.TPS.Actual, r.TPS.Actual
 	if r.TTFT.Source == "request_preparation" {
 		r.setActualBounds(0, r.GenerationSeconds)
 	}
@@ -447,13 +474,91 @@ func (r *liveResponse) setActualBounds(minimum, maximum float64) {
 	r.TPS.ActualMax = ratio(float64(r.Tokens.Output), minimum)
 }
 
+type liveTurnTimingKey struct {
+	Responses, Events               int
+	Status, ReadError               string
+	Orphan                          liveOrphanStamp
+	FirstToken                      *int64
+	Corrections                     uint64
+	HasEvents, Pending, Unavailable bool
+}
+
+type liveTurnTiming struct {
+	key       liveTurnTimingKey
+	through   time.Time
+	consensus bool
+	metrics   liveMetrics
+	revision  uint64
+}
+
+// Called under m.mu. Rollout responses are append-only for the lifetime of a
+// turn. Later log inserts only affect it through its evidence horizon, while a
+// correction to an existing native/cache observation invalidates the thread.
+func turnTimingEnd(s *liveSession, turn *liveTurn) time.Time {
+	end := turn.EndedAt
+	if end.IsZero() {
+		end = s.UpdatedAt
+	}
+	return maxTime(end, turn.lastEvidence)
+}
+
+func (m *liveMonitor) turnTimingKey(s *liveSession, turn *liveTurn) liveTurnTimingKey {
+	end := turnTimingEnd(s, turn)
+	thread := m.timings.threads[s.ID]
+	return liveTurnTimingKey{
+		Responses: len(turn.Responses), Status: turn.Status, FirstToken: turn.TimeToFirstTokenMS,
+		Events:    sort.Search(len(thread), func(i int) bool { return thread[i].at.After(end) }),
+		HasEvents: len(thread) != 0, Corrections: m.timings.threadCorrections[s.ID],
+		Orphan: m.timings.orphanStampBefore(end), ReadError: m.timingError,
+		Pending: m.timings.pending, Unavailable: m.timings.unavailable,
+	}
+}
+
+// Late evidence can revise old requests. For an append, compare the evidence
+// up to the old horizon as well as the count across the entire turn when a
+// missing request was inferred using the turn's overall transport.
+func (m *liveMonitor) reusableTiming(s *liveSession, old, next liveTurnTimingKey, through time.Time, consensus bool) bool {
+	if old == next {
+		return true
+	}
+	if next.Responses < old.Responses || (consensus && next.Events != old.Events) {
+		return false
+	}
+	thread := m.timings.threads[s.ID]
+	next.Responses = old.Responses
+	next.Events = sort.Search(len(thread), func(i int) bool { return thread[i].at.After(through) })
+	next.Orphan = m.timings.orphanStampBefore(through)
+	return old == next
+}
+
+func usesTurnConsensus(r *liveResponse) bool {
+	return r.Transport == "unknown" || strings.HasPrefix(r.TransportSource, "turn_consensus")
+}
+
 func (m *liveMonitor) timedTurn(s *liveSession, turn *liveTurn) liveMetrics {
+	key := m.turnTimingKey(s, turn)
+	prev := turn.timing
+	if prev != nil && prev.key == key {
+		return prev.metrics
+	}
+	start := 0
 	metrics := liveMetrics{}
-	for _, recorded := range turn.Responses {
+	consensus := false
+	if prev != nil && m.reusableTiming(s, prev.key, key, prev.through, prev.consensus) {
+		start, metrics, consensus = prev.key.Responses, prev.metrics, prev.consensus
+		if start == len(turn.Responses) {
+			prev.key, prev.through = key, turnTimingEnd(s, turn)
+			return metrics
+		}
+	}
+	for _, recorded := range turn.Responses[start:] {
 		r := recorded
 		m.enrichTiming(s, turn, &r)
+		consensus = consensus || usesTurnConsensus(&r)
 		metrics.add(r)
 	}
+	m.turnRevision++
+	turn.timing = &liveTurnTiming{key: key, metrics: metrics, revision: m.turnRevision, through: turnTimingEnd(s, turn), consensus: consensus}
 	return metrics
 }
 

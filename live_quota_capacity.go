@@ -20,7 +20,7 @@ type liveQuotaCapacityPoint struct {
 	TierFallbacks int       `json:"tier_fallback_responses,omitempty"`
 }
 
-func rollingQuotaCapacity(ctx context.Context, group *liveQuotaSeries, records []liveQuotaRecord, rules liveQuotaRules, from, to time.Time, lookback time.Duration) liveQuotaCapacityHistory {
+func rollingQuotaCapacity(ctx context.Context, group *liveQuotaSeries, records []*liveQuotaRecord, rules liveQuotaRules, from, to time.Time, lookback time.Duration) liveQuotaCapacityHistory {
 	history := liveQuotaCapacityHistory{LookbackSeconds: lookback.Seconds(), Points: []liveQuotaCapacityPoint{}}
 	if group == nil || from.After(to) {
 		return history
@@ -29,7 +29,10 @@ func rollingQuotaCapacity(ctx context.Context, group *liveQuotaSeries, records [
 	step := max(time.Minute, ((to.Sub(from)/targetIntervals+time.Minute-1)/time.Minute)*time.Minute)
 	history.StepSeconds = step.Seconds()
 
-	scratch := make([]liveQuotaPoint, len(group.Points))
+	var scratch, rises []liveQuotaPoint
+	// Samples advance chronologically. Confirmed rollbacks stay confirmed in
+	// every later prefix. Only the first unresolved one needs a temporary replay.
+	checked, accepted := 0, 0
 	type intervalCost struct {
 		credits   float64
 		fallbacks int
@@ -45,14 +48,39 @@ func rollingQuotaCapacity(ctx context.Context, group *liveQuotaSeries, records [
 		result := liveQuotaCapacityPoint{At: at}
 		end := sort.Search(len(group.Points), func(i int) bool { return group.Points[i].At.After(at) })
 		if end > 1 {
-			// A later snapshot may confirm a rollback; classify only the
-			// records available through this point's timestamp.
-			points := scratch[:end]
-			copy(points, group.Points[:end])
-			classifyQuotaPoints(points)
-			latest := points[end-1]
+			windowStart := at.Add(-lookback)
+			raw := group.Points[:end]
+			latest := raw[end-1]
+			var points []liveQuotaPoint
+			for checked < end {
+				p := raw[checked]
+				if p.Stale {
+					if !quotaShortRollback(raw, checked, raw[accepted]) {
+						start := sort.Search(end, func(i int) bool { return !raw[i].At.Before(windowStart) }) - 1
+						start = max(0, min(start, accepted))
+						for start > 0 && raw[start].Stale {
+							start--
+						}
+						scratch = append(scratch[:0], raw[start:]...)
+						classifyQuotaPoints(scratch[accepted-start:])
+						points = scratch
+						break
+					}
+				} else {
+					// Keep each segment boundary and the first point on every plateau.
+					if checked == 0 || p.Segment != raw[accepted].Segment || p.UsedPercent != raw[accepted].UsedPercent {
+						rises = append(rises, p)
+					}
+					accepted = checked
+				}
+				checked++
+			}
+			if points == nil {
+				start := sort.Search(len(rises), func(i int) bool { return !rises[i].At.Before(windowStart) })
+				points = rises[max(0, start-1):]
+			}
 			var credits float64
-			forEachQuotaChange(points, at.Add(-lookback), func(anchor, point liveQuotaPoint, excluded bool) {
+			forEachQuotaChange(points, windowStart, func(anchor, point liveQuotaPoint, excluded bool) {
 				if excluded || !quotaCalibrationCompatible(point, latest) {
 					return
 				}

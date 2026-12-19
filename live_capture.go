@@ -248,19 +248,15 @@ func (m *liveMonitor) pollCapture(now time.Time) {
 		key := capturedRecordKey(record)
 		m.captureRecords[key] = record
 	}
-	if len(records) > 0 {
+	if len(m.captureRecords) > 65536 {
 		ordered := make([]liveCapturedTiming, 0, len(m.captureRecords))
 		for _, record := range m.captureRecords {
 			ordered = append(ordered, record)
 		}
 		sort.Slice(ordered, func(i, j int) bool { return ordered[i].RequestStartMS > ordered[j].RequestStartMS })
-		if len(ordered) > 65536 {
-			ordered = ordered[:65536]
-			m.captureRecords = map[string]liveCapturedTiming{}
-			for _, record := range ordered {
-				key := capturedRecordKey(record)
-				m.captureRecords[key] = record
-			}
+		m.captureRecords = make(map[string]liveCapturedTiming, 65536)
+		for _, record := range ordered[:65536] {
+			m.captureRecords[capturedRecordKey(record)] = record
 		}
 	}
 
