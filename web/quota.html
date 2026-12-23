@@ -10,17 +10,61 @@
 #capacityPlot.selected svg{cursor:grab;touch-action:none}#capacityPlot.panning svg{cursor:grabbing}
 #capacityPointInfo{overflow-wrap:anywhere;min-height:3.1em;margin-bottom:0}
 .capacity-chart-tools button:disabled{opacity:.5;cursor:default}
+.capacity-heading{justify-content:flex-start;gap:8px 14px;flex-wrap:wrap}
+#estimateStatus{margin-left:auto}
+#calcStatus,#recordStatus,#calcComparison,#remainingShare{color:var(--accent);font-size:13px;font-weight:500;font-variant-numeric:tabular-nums}
+#calcStatus:before{content:"";display:inline-block;width:7px;height:7px;background:currentColor;border-radius:50%;margin-right:7px;vertical-align:2px}
+#calcStatus.pending,#recordStatus.pending{color:var(--warn)}
+.capacity-label{display:flex;gap:4px 10px;align-items:baseline;flex-wrap:wrap}
+#calcComparison,#remainingShare{margin-left:auto}
+.capacity-cards .card{display:flex;flex-direction:column;min-width:0}
+.credit-hero{margin:7px 0 3px;font-size:32px}
+.token-summary{display:flex;align-items:baseline;gap:3px 12px;flex-wrap:wrap;padding-top:13px;margin-top:13px;border-top:1px solid var(--border)}
+.token-summary .capacity-value{font-size:23px;letter-spacing:0;margin:0}
+#calibrationWindow{font-size:13px;line-height:1.65;margin:12px 0 0;font-variant-numeric:tabular-nums}
+#recordStatus{font-size:12px}
+#recordRangeText{display:inline-block;margin-right:12px}
+main.waiting #capacitySummary .card>:not(.capacity-label),main.waiting #capacitySummary>p,main.waiting #capacityCaveat,main.waiting #calcComparison,main.waiting #remainingShare,main.waiting .snapshot-strip,main.waiting #evidence>*:not(summary),main.waiting #percentPanel>:not(.chart-head),main.history-waiting #capacityPlot,main.history-waiting #capacityPointInfo,main.history-waiting #capacityHistoryNote,main.history-waiting #capacityPlotHint{visibility:hidden}
+main.waiting .capacity-cards .card{position:relative}
+main.waiting .capacity-cards .card:after{content:attr(data-placeholder);position:absolute;left:22px;top:45%;font-size:17px;color:var(--muted)}
+@media(max-width:700px){.capacity-heading{gap:5px 9px}#calcStatus{order:3;flex-basis:100%}#calcComparison{margin-left:0}.credit-hero{font-size:27px}.token-summary{gap:3px 8px}.token-summary .capacity-value{font-size:20px}}
 </style></head><body><header><div><h1>Codex <span>TPS Live</span> · 额度趋势</h1><div class="subtitle">真实额度快照 · 等效积分与容量估算 · 仅本机</div></div><nav class="page-nav" aria-label="主导航"><a href="/">对话明细</a><a href="/trends">速度趋势</a><a href="/quota" aria-current="page">额度趋势</a><a href="/nodes">节点测速</a><a href="/traffic">流量记录</a><a href="/ws-diagnostics">WebSocket 诊断</a></nav><div class="actions"><span id="connection" role="status">正在读取额度</span><button id="pause" type="button">暂停显示</button><button id="theme" type="button">浅色主题</button></div></header>
 <main><section class="panel primary-controls" aria-label="模型与计算范围"><div class="fields"><label>目标模型<select id="model"><option value="gpt-6.1-sol">gpt-6.1-sol</option></select></label><label>速度<select id="tier"><option value="default">default</option><option value="fast">fast</option><option value="ultrafast">ultra fast</option></select></label><div class="row ranges" aria-label="计算范围"><span class="muted">计算范围 · 最近</span><button data-hours="1" aria-pressed="false">1 小时</button><button data-hours="6" aria-pressed="false">6 小时</button><button data-hours="12" aria-pressed="false">12 小时</button><button data-hours="24" aria-pressed="true">24 小时</button><button data-hours="168" aria-pressed="false">7 天</button><button data-hours="720" aria-pressed="false">30 天</button></div></div><div class="row options-row"><label>额度桶<select id="bucket"><option value="codex">codex</option></select></label><label>周期<select id="window"><option value="primary">主周期</option><option value="secondary">次周期</option></select></label><label>积分口径<select id="basis"><option value="included">订阅内含额度</option><option value="credits">购买积分</option></select></label><label>上下文<select id="context"><option value="standard">Codex 标准积分</option><option value="api_assumption">API 长上下文假设（Codex 未确认）</option></select></label></div><form id="rangeForm" class="fields custom-range" aria-label="自定义计算范围"><label>开始时间<input id="from" type="datetime-local" required></label><label>结束时间<input id="to" type="datetime-local" required></label><button id="applyRange" type="submit" aria-pressed="false">应用计算范围</button><span class="muted">本机时区 · 应用后固定范围</span><span id="rangeError" class="error" role="status"></span></form><p id="rangeText" class="muted"></p></section>
 <div id="notice" class="notice hidden" role="status"></div><div id="contextWarning" class="notice hidden">API 长上下文假设已启用：超过 272,000 输入 token 的输入/缓存按 2 倍、输出按 1.5 倍；Codex 尚未确认。</div>
-<section aria-label="预计混合 token 容量"><div class="capacity-heading"><h2>预计额度与可处理 token</h2><span id="estimateStatus" class="pill">等待样本</span></div><div class="capacity-cards"><div class="card"><div class="capacity-label">满额预计等效积分</div><div id="fullCreditsHero" class="credit-hero">—</div><div class="muted">可处理混合 token</div><div id="fullCapacity" class="capacity-value">—</div><div id="fullExact" class="muted">等待额度与真实用量记录</div></div><div class="card"><div class="capacity-label">剩余预计等效积分</div><div id="remainingCreditsHero" class="credit-hero accent">—</div><div class="muted">可处理混合 token</div><div id="remainingCapacity" class="capacity-value accent">—</div><div id="remainingExact" class="muted">缓存 + 非缓存输入 + 输出的混合总量</div></div></div><p class="muted hero-credit-note">计算范围决定满额校准、剩余额度和 Token 比例样本。图上拖选只影响耗尽预测。等效积分不是官方精确余额。<span id="usedCreditsHero"></span></p><p id="actualQuery" class="muted"></p><p id="mixSource" class="mix-source">比例来自真实记录；等待样本。</p><div id="capacityCaveat" class="muted"></div></section>
+<section aria-label="预计混合 token 容量">
+ <div class="capacity-heading">
+  <h2>预计额度与可处理 token</h2>
+  <span id="calcStatus" role="status" aria-atomic="true">正在计算…</span>
+  <span id="estimateStatus" class="pill">等待样本</span>
+ </div>
+ <div id="capacitySummary" aria-busy="true">
+  <div class="capacity-cards">
+   <div class="card">
+    <div class="capacity-label">满额预计等效积分 <span id="calcComparison"></span></div>
+    <div id="fullCreditsHero" class="credit-hero">—</div>
+    <div id="calibrationFormula" class="muted" title="先用未舍入的区间消耗计算满额，显示时才将积分保留两位小数。"></div>
+    <div class="token-summary"><span class="muted">可处理混合 token</span><strong id="fullCapacity" class="capacity-value">—</strong><span id="fullExact" class="muted"></span></div>
+   </div>
+   <div class="card">
+    <div class="capacity-label">剩余预计等效积分 <span id="remainingShare"></span></div>
+    <div id="remainingCreditsHero" class="credit-hero accent">—</div>
+    <div id="usedCreditsHero" class="muted"></div>
+    <div class="token-summary"><span class="muted">可处理混合 token</span><strong id="remainingCapacity" class="capacity-value accent">—</strong><span id="remainingExact" class="muted"></span></div>
+   </div>
+  </div>
+  <p id="calibrationWindow"></p>
+  <p id="actualQuery" class="muted"></p>
+  <p id="mixSource" class="mix-source"></p>
+  <div id="capacityCaveat" class="muted"></div>
+ </div>
+</section>
 <section class="panel" aria-label="满额等效积分历史"><div class="chart-head"><h2>满额预计等效积分变化</h2><div id="capacityChartTools" class="actions capacity-chart-tools" aria-label="积分图视窗"><button type="button" data-capacity-action="in" aria-label="放大积分图" disabled>+</button><button type="button" data-capacity-action="out" aria-label="缩小积分图" disabled>−</button><button type="button" data-capacity-action="fit" disabled>自适应</button><button type="button" data-capacity-action="reset" disabled>恢复全图</button></div></div>
 <div class="row ranges" aria-label="记录范围"><span class="muted">记录范围 · 最近</span><button data-record-hours="1" aria-pressed="false">1 小时</button><button data-record-hours="6" aria-pressed="false">6 小时</button><button data-record-hours="12" aria-pressed="false">12 小时</button><button data-record-hours="24" aria-pressed="true">24 小时</button><button data-record-hours="168" aria-pressed="false">7 天</button><button data-record-hours="720" aria-pressed="false">30 天</button></div>
-<form id="recordRangeForm" class="fields custom-range" aria-label="自定义记录范围"><label>开始时间<input id="recordFrom" type="datetime-local" required></label><label>结束时间<input id="recordTo" type="datetime-local" required></label><button id="applyRecordRange" type="submit" aria-pressed="false">应用记录范围</button><span id="recordRangeError" class="error" role="status"></span></form><p id="recordRangeText" class="muted"></p>
+<form id="recordRangeForm" class="fields custom-range" aria-label="自定义记录范围"><label>开始时间<input id="recordFrom" type="datetime-local" required></label><label>结束时间<input id="recordTo" type="datetime-local" required></label><button id="applyRecordRange" type="submit" aria-pressed="false">应用记录范围</button><span id="recordRangeError" class="error" role="status"></span></form><p id="recordRangeText" class="muted"></p><span id="recordStatus" role="status"></span>
 <p id="capacityHistoryNote" class="muted"></p><p id="capacityPlotHint" class="muted" hidden>单击选中后滚轮缩放、拖动平移。Shift 只缩放纵轴，Ctrl 只缩放横轴，双击自适应。</p><div id="capacityPlot" class="empty" aria-describedby="capacityPlotHint">正在读取历史估算…</div><p id="capacityPointInfo" class="muted"></p></section>
 <div class="snapshot-strip"><span>当前剩余 <strong id="remaining">—</strong> <span id="used"></span></span><span>周期 <strong id="period">未知</strong> <span id="plan"></span></span><span>重置 <strong id="countdown">未知</strong></span><span>最近上报 <span id="latestAt">—</span></span></div>
-<section class="panel"><div class="chart-head"><h2>额度阶梯曲线</h2><label>纵轴<select id="axis"><option value="remaining_percent">剩余百分比</option><option value="used_percent">已用百分比</option></select></label><label>纵轴范围<select id="scale"><option value="auto">自适应</option><option value="full">0–100%（容纳超界值）</option></select></label></div><p id="seriesNote" class="muted">主、次周期独立显示；重置或分段变化时断线。</p><div class="forecast-summary" aria-label="额度耗尽时间预测"><div class="forecast-heading"><h3>预计耗尽时间</h3><span id="forecastStatus" class="pill">等待样本</span></div><div class="forecast-layout"><div><div id="forecastAt" class="forecast-value">—</div><div id="forecastDuration" class="muted">按选区消耗速率线性外推</div></div><div><div id="forecastRate">平均消耗 — 个百分点/小时</div><div id="forecastBasis" class="muted"></div><div id="forecastAsOf" class="muted"></div></div></div><div class="row forecast-controls"><label>消耗参考区间<select id="forecastWindow"><option value="1">最近 1 小时</option><option value="6" selected>最近 6 小时</option><option value="12">最近 12 小时</option><option value="24">最近 24 小时</option><option value="0">整个图表范围</option><option value="custom" disabled>自定义选区</option></select></label><span id="forecastRangeText" class="muted"></span><details id="forecastManual"><summary>手动选区</summary><form id="forecastForm" class="fields"><label>预测区间开始<input id="forecastFrom" type="datetime-local" step="1" required></label><label>预测区间结束<input id="forecastTo" type="datetime-local" step="1" required></label><button type="submit">应用预测区间</button><span id="forecastError" class="error" role="status"></span></form></details></div><p id="forecastNote" class="muted">预测只参考实际额度变化，不依赖积分估算。</p></div><p id="brushHint" class="muted">在绘图区横向拖拽选择消耗参考区间，松开后计算；选区不改变满额校准基线。按 Esc 可取消拖拽。</p><div id="plot" class="empty">正在读取所选时间范围的额度记录…</div><div class="quota-legend" aria-label="额度点图例"><span><i class="legend-dot" aria-hidden="true"></i>有效快照 · 阶梯连接</span><span><i class="legend-dot stale" aria-hidden="true"></i>短时回退 · 迟到快照</span></div><div id="pointInfo" class="muted">悬停查看上报时间、百分比和重置时间。</div></section>
-<details class="panel"><summary>估算依据与等效积分</summary><p class="muted">等效积分用于将本机消耗与额度百分点对应，不是账户官方积分余额；估计不构成额度保证。</p><div class="evidence-values"><span>满额 / 已用 / 剩余等效积分 <b id="creditsValue">— / — / —</b></span><span id="creditRange"></span><span id="mixedCost"></span></div><p id="mixDetail"></p><p id="sampleInfo"></p><div id="estimateNotes" class="notice hidden"></div><p id="history"></p><p>重置时间 <span id="resetAt">—</span></p><h3>校准区间的模型消耗依据</h3><div class="table-wrap"><table><thead><tr><th>模型 / 服务层</th><th>响应</th><th>输入（含缓存）</th><th>缓存输入</th><th>输出</th><th>等效积分</th><th>长上下文 / 未计价</th></tr></thead><tbody id="modelsBody"></tbody></table></div><h3>计算范围内的额度变化依据</h3><div class="table-wrap"><table><thead><tr><th>上报时间</th><th>已用变化</th><th>百分点</th><th>对应积分</th><th>折算满额积分</th><th>计价 / 未计价响应</th></tr></thead><tbody id="changesBody"></tbody></table></div>
+<section class="panel" id="percentPanel"><div class="chart-head"><h2>额度阶梯曲线</h2><label>纵轴<select id="axis"><option value="remaining_percent">剩余百分比</option><option value="used_percent">已用百分比</option></select></label><label>纵轴范围<select id="scale"><option value="auto">自适应</option><option value="full">0–100%（容纳超界值）</option></select></label></div><p id="seriesNote" class="muted">主、次周期独立显示；重置或分段变化时断线。</p><div class="forecast-summary" aria-label="额度耗尽时间预测"><div class="forecast-heading"><h3>预计耗尽时间</h3><span id="forecastStatus" class="pill">等待样本</span></div><div class="forecast-layout"><div><div id="forecastAt" class="forecast-value">—</div><div id="forecastDuration" class="muted">按选区消耗速率线性外推</div></div><div><div id="forecastRate">平均消耗 — 个百分点/小时</div><div id="forecastBasis" class="muted"></div><div id="forecastAsOf" class="muted"></div></div></div><div class="row forecast-controls"><label>消耗参考区间<select id="forecastWindow"><option value="1">最近 1 小时</option><option value="6" selected>最近 6 小时</option><option value="12">最近 12 小时</option><option value="24">最近 24 小时</option><option value="0">整个图表范围</option><option value="custom" disabled>自定义选区</option></select></label><span id="forecastRangeText" class="muted"></span><details id="forecastManual"><summary>手动选区</summary><form id="forecastForm" class="fields"><label>预测区间开始<input id="forecastFrom" type="datetime-local" step="1" required></label><label>预测区间结束<input id="forecastTo" type="datetime-local" step="1" required></label><button type="submit">应用预测区间</button><span id="forecastError" class="error" role="status"></span></form></details></div><p id="forecastNote" class="muted">预测只参考实际额度变化，不依赖积分估算。</p></div><p id="brushHint" class="muted">在绘图区横向拖拽选择消耗参考区间，松开后计算；选区不改变满额校准基线。按 Esc 可取消拖拽。</p><div id="plot" class="empty">正在读取所选时间范围的额度记录…</div><div class="quota-legend" aria-label="额度点图例"><span><i class="legend-dot" aria-hidden="true"></i>有效快照 · 阶梯连接</span><span><i class="legend-dot stale" aria-hidden="true"></i>短时回退 · 迟到快照</span></div><div id="pointInfo" class="muted">悬停查看上报时间、百分比和重置时间。</div></section>
+<details id="evidence" class="panel"><summary>估算依据与等效积分</summary><p class="muted">等效积分用于将本机消耗与额度百分点对应，不是账户官方积分余额；估计不构成额度保证。</p><div class="evidence-values"><span>满额 / 已用 / 剩余等效积分 <b id="creditsValue">— / — / —</b></span><span id="creditRange"></span><span id="mixedCost"></span></div><p id="mixDetail"></p><p id="sampleInfo"></p><div id="estimateNotes" class="notice hidden"></div><p id="history"></p><p>重置时间 <span id="resetAt">—</span></p><h3>校准区间的模型消耗依据</h3><div class="table-wrap"><table><thead><tr><th>模型 / 服务层</th><th>响应</th><th>输入（含缓存）</th><th>缓存输入</th><th>输出</th><th>等效积分</th><th>长上下文 / 未计价</th></tr></thead><tbody id="modelsBody"></tbody></table></div><h3>计算范围内的额度变化依据</h3><div class="table-wrap"><table><thead><tr><th>上报时间</th><th>已用变化</th><th>百分点</th><th>对应积分</th><th>折算满额积分</th><th>计价 / 未计价响应</th></tr></thead><tbody id="changesBody"></tbody></table></div>
 </details><details class="panel"><summary>规则、假设与官方来源</summary><p>GPT‑6.3 Astra 支持标准和 Fast，常规 Fast 2×。已识别的 Plus、Pro、Business 订阅采用约 1/3 的等效积分权重；购买积分沿用标准积分表。Business 的 Fast 优惠按响应时间处理。</p><p>GPT‑6.2 Astra 和 Sol 的 Fast 为 2×。Ultrafast 在订阅内含额度中为 6×，购买积分的优惠倍率为 3×，2027 年 3 月 1 日起（太平洋时间）为 6×。已记录响应按原记录时间计价，目标 token 容量按计算范围结束时间计价。较早模型按各自的官方费率和速度倍率计算。</p><p>默认采用 Codex 标准积分表，每次请求的完整输入上下文均照计，包含重复上下文；缓存输入是总输入的一部分，不将缓存写入再加一次。推理 token 已包含在输出中。混合 token = 非缓存输入 + 缓存输入 + 输出；比例取自真实响应，不手工假定每次请求结构。</p><p>超过 272,000 输入 token 的输入/缓存 2×、输出 1.5× 仅有 API 规则依据；只有主动选择“API 长上下文情景”才应用，并不表述为 Codex 官方规则。</p><p>额度快照按独立 bucket 与 primary / secondary 周期处理；重复快照不相加，重置和分段边界不连线；重置时间的轻微漂移由后端统一判断分段。汇总各可比连续段内有计价消耗的完整区间，超过 6 小时的上报空窗断段。单一账号是本页估算假设。本机日志可能遗漏其他设备、客户端或历史消耗，积分与额度更新也可能延迟，因此估计区间不构成额度保证。</p><p id="rulesNote"></p><div id="sources"></div></details><p id="updated" class="muted"></p></main>
 <script>
 'use strict';
@@ -36,7 +80,10 @@ function theme(){document.documentElement.classList.toggle('light',light);$('the
 const fmt=n=>n==null||!Number.isFinite(Number(n))?'—':nf.format(Number(n)),pct=n=>n==null||!Number.isFinite(Number(n))?'—':pf.format(Number(n))+'%',tierName=t=>({default:'default',fast:'fast',priority:'fast',ultrafast:'ultra fast'}[t]||'unknow');
 const fmtCredit=n=>n==null||!Number.isFinite(Number(n))?'—':cf.format(Number(n));
 function stamp(v){if(v==null||v==='')return NaN;if(typeof v==='number')return Math.abs(v)<1e11?v*1000:v;return Date.parse(v);}
-function when(v){const t=stamp(v);return Number.isFinite(t)&&t>0?new Date(t).toLocaleString('zh-CN',{hour12:false}):'—';}
+const timeOptions={hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false};
+const clockFormat=new Intl.DateTimeFormat('zh-CN',timeOptions);
+const dateFormat=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'numeric',day:'numeric',...timeOptions});
+function when(v){const t=stamp(v);return Number.isFinite(t)&&t>0?dateFormat.format(t):'—';}
 function localTime(t){const d=new Date(t);return new Date(t-d.getTimezoneOffset()*60000).toISOString().slice(0,16);}
 function node(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n;}
 function svg(tag,attrs={},text){const n=document.createElementNS(NS,tag);for(const [k,v]of Object.entries(attrs))n.setAttribute(k,v);if(text!=null)n.textContent=text;return n;}
@@ -49,6 +96,9 @@ function syncTimeRange(controls, now){
   range.to=now;
   range.from=now-range.hours*3600000;
  }
+ const signature=[range.from,range.to,range.hours,range.dirty].join('|');
+ if(controls.signature===signature)return false;
+ controls.signature=signature;
  if(!range.dirty){
   $(from).value=localTime(range.from);
   $(to).value=localTime(range.to);
@@ -58,12 +108,13 @@ function syncTimeRange(controls, now){
   b.setAttribute('aria-pressed',String(Number(b.getAttribute(preset))===range.hours));
  }
  $(apply).setAttribute('aria-pressed',String(!range.hours));
+ return true;
 }
 function syncRange(){
  const now=Math.floor(Date.now()/60000)*60000+60000;
- syncTimeRange(calculationControls,now);
+ const changed=syncTimeRange(calculationControls,now);
  syncTimeRange(recordControls,now);
- syncForecastControls();
+ if(changed)syncForecastControls();
 }
 function option(select,value,label){if(![...select.options].some(o=>o.value===value))select.add(new Option(label||value,value));}
 function syncTierOptions(){
@@ -82,7 +133,78 @@ function syncTierOptions(){
 }
 for(const k of Object.keys(defaults)){if($(k).tagName==='SELECT')option($(k),String(state.settings[k]));$(k).value=String(state.settings[k]);}
 syncTierOptions();
-function invalidate(){$('contextWarning').classList.toggle('hidden',state.settings.context!=='api_assumption');state.version++;state.controller?.abort();state.plotSignature='';state.tableSignature='';$('connection').textContent=state.paused?'显示已暂停':'设置已应用 · 等待刷新';save();}
+const main=document.querySelector('main');
+const calculation={last:null,comparison:null,waiting:true,historyWaiting:true,time:'',status:'',historyStatus:''};
+function rangeLabel(range){
+ if(!range.hours)return '自定义 '+quotaLookbackLabel((range.to-range.from)/1000);
+ return range.hours>=168?range.hours/24+' 天':range.hours+' 小时';
+}
+function setText(id,text){const el=$(id);if(el.textContent!==text)el.textContent=text;}
+function requestStatus(error=''){
+ const paused=state.paused;
+ const message=paused?'暂停显示':error?'读取失败 · 将自动重试':'正在计算…';
+ const waiting=calculation.waiting,historyWaiting=calculation.historyWaiting;
+ main.classList.toggle('waiting',waiting);
+ main.classList.toggle('history-waiting',historyWaiting);
+ $('capacitySummary').setAttribute('aria-busy',String(waiting&&!paused));
+ capacityPlot.setAttribute('aria-busy',String(historyWaiting&&!paused));
+ if(waiting){
+  setText('calcStatus',rangeLabel(state)+' · '+(paused?'已暂停，恢复后计算':message));
+  setText('estimateStatus',paused?'待恢复':error?'未更新':'计算中');
+  for(const card of document.querySelectorAll('.capacity-cards .card'))card.dataset.placeholder=paused?'恢复显示后计算':message;
+ }else{
+  const prefix=paused?'已暂停 · ':error?'更新失败，保留上次结果 · ':'';
+  setText('calcStatus',prefix+calculation.status);
+ }
+ $('calcStatus').classList.toggle('pending',!!(waiting||paused||error||state.data?.calculation_pending_files));
+ setText('recordStatus',historyWaiting?(paused?'已暂停，恢复后更新曲线':error?message:'正在更新曲线…'):calculation.historyStatus);
+ $('recordStatus').classList.toggle('pending',!!(historyWaiting||state.data?.pending_files));
+}
+function invalidate(historyOnly=false){
+ $('contextWarning').classList.toggle('hidden',state.settings.context!=='api_assumption');
+ state.version++;
+ state.controller?.abort();
+ if(!historyOnly)calculation.waiting=true;
+ calculation.historyWaiting=true;
+ requestStatus();
+ setText('connection',state.paused?'显示已暂停':historyOnly?'正在更新历史曲线':'正在计算额度');
+ save();
+}
+function comparisonText(current,previous){
+ if(!previous||current.pending||previous.pending||current.full==null&&previous.full==null)return '';
+ const counts=fmt(previous.intervals)+' → '+fmt(current.intervals)+' 个区间';
+ if(current.full==null||previous.full==null)return '上次 '+previous.label+' · '+counts;
+ const delta=Number(fmtCredit(current.full).replaceAll(',',''))-Number(fmtCredit(previous.full).replaceAll(',',''));
+ const change=delta===0?'满额相同（保留两位）':(delta>0?'+':'−')+fmtCredit(Math.abs(delta));
+ return '较上次 '+previous.label+' '+change+' · '+counts;
+}
+function showCalculation(d){
+ const e=d.estimate,latest=d.latest,prior=calculation.last;
+ const next={range:state.hours||[state.from,state.to].join('/'),label:rangeLabel(state),config:JSON.stringify(state.settings),
+  full:e.full_credits,intervals:e.intervals,pending:d.calculation_pending_files,from:d.from,to:d.to,
+  sample:JSON.stringify([e.from,e.to,e.status,e.credits,e.delta_percent,e.priced_responses,e.unpriced_responses,e.target,latest])};
+ if(prior?.config!==next.config)calculation.comparison=null;
+ else if(prior.range!==next.range)calculation.comparison=prior;
+ const previous=calculation.comparison;
+ setText('calcComparison',comparisonText(next,previous));
+ $('calcComparison').title=previous?'上次计算范围 '+when(previous.from)+' — '+when(previous.to)+' · 满额 '+fmtCredit(previous.full)+' 等效积分':'';
+ const hasEstimate=e.intervals>0&&e.full_credits!=null;
+ const reason=!latest?'所选范围内没有该周期的额度快照':'暂无完整计价区间，请扩大计算范围或等待下一次额度变化';
+ setText('calibrationFormula',hasEstimate?'约 '+fmtCredit(e.credits)+' 等效积分 ÷ '+percentNumber(e.delta_percent)+' 个百分点 × 100':reason);
+ setText('calibrationWindow',hasEstimate?'采用 '+fmt(e.intervals)+' 个有效区间 · '+when(e.from)+' — '+when(e.to)+' · 已计价 '+fmt(e.priced_responses)+' 次响应'+(e.unpriced_responses?' · 未计价 '+fmt(e.unpriced_responses)+' 次':''):'当前范围尚不能估算满额');
+ setText('remainingShare',latest?(latest.expired?'快照已过期':'剩余 '+pct(latest.remaining_percent)):'');
+ setText('usedCreditsHero',latest?'快照 '+when(latest.at)+(e.used_credits!=null?' · 已用约 '+fmtCredit(e.used_credits)+' 等效积分':''):'没有可用的剩余额度快照');
+ // A separate record range or a forecast brush isn't a new calibration.
+ if(calculation.waiting||!prior||prior.from!==next.from||prior.to!==next.to||prior.pending!==next.pending||prior.intervals!==next.intervals||prior.config!==next.config||prior.sample!==next.sample){
+  calculation.time=clockFormat.format(Date.now());
+ }
+ const result=next.pending?'补读中 · '+fmt(next.pending)+' 个文件':hasEstimate?'已重算':latest?'已检查 · 样本不足':'已检查 · 无快照';
+ calculation.status=next.label+' · '+result+' · '+calculation.time;
+ calculation.historyStatus=(d.pending_files?'历史补读中':'曲线已更新')+' · 记录范围只影响历史曲线';
+ calculation.last=next;
+ calculation.waiting=calculation.historyWaiting=false;
+ requestStatus();
+}
 function applyTimeRange(controls,hours,from,to){
  const {range,error}=controls;
  range.hours=hours;
@@ -98,8 +220,9 @@ function applyTimeRange(controls,hours,from,to){
   state.forecastNotice='';
   $('forecastError').textContent='';
  }
+ controls.signature='';
  syncRange();
- invalidate();
+ invalidate(controls===recordControls);
  refresh();
 }
 for(const controls of [calculationControls,recordControls]){
@@ -377,10 +500,27 @@ function drawCapacityHistory(force=false){
  capacityChart.plot={chart,bounds,view,L,T,pw,ph};
  capacityPlot.replaceChildren(chart);
 }
-function draw(force=false){if(state.drag)return;const d=state.data;if(!d)return;const {from,to}=state,s=selected(d),points=(s?.points||[]).filter(p=>stamp(p.at)>=from&&stamp(p.at)<=to),axis=$('axis').value,W=Math.max(280,Math.round($('plot').clientWidth)),H=300,L=60,R=23,T=22,B=48,signature=JSON.stringify([s?.id,state.settings.window,points,axis,$('scale').value,from,to,W,state.forecastHours,state.forecastRange]);if(!force&&signature===state.plotSignature)return;state.plotSignature=signature;$('seriesNote').textContent=s?[s.limit_name||s.bucket,s.window==='secondary'?'次周期':'主周期',fmt(s.window_minutes)+' 分钟',points.length+' 条快照','重置或分段变化时断线'].join(' · '):'该周期未记录；主、次周期独立，不使用其他周期替代。';if(!points.length){$('plot').className='empty';$('plot').textContent=s?'所选时间范围暂无额度快照。额度记录上报后会自动显示。':'该周期未记录。额度记录上报后会自动显示。';return;}$('plot').className='';const values=points.filter(p=>p[axis]!=null&&Number.isFinite(Number(p[axis]))).map(p=>Number(p[axis]));let low=values.reduce((n,v)=>Math.min(n,v),Infinity),high=values.reduce((n,v)=>Math.max(n,v),-Infinity);if(!values.length){low=0;high=100;}if($('scale').value==='full'){low=Math.min(0,low);high=Math.max(100,high);}else{const pad=Math.max(.2,(high-low)*.1);low-=pad;high+=pad;}const rough=(high-low)/5,power=10**Math.floor(Math.log10(rough)),tick=[1,2,5,10].find(n=>n*power>=rough)*power,ymin=Math.floor(low/tick)*tick,ymax=Math.ceil(high/tick)*tick;$('seriesNote').textContent+=' · 纵轴 '+pct(ymin)+'–'+pct(ymax);const chart=svg('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':(s.limit_name||s.bucket)+'额度阶梯曲线，'+points.length+'条快照'}),x=t=>L+(t-from)/(to-from)*(W-L-R),y=p=>T+(ymax-p)/(ymax-ymin)*(H-T-B);for(let i=0;i<=Math.round((ymax-ymin)/tick);i++){const p=Number((ymin+i*tick).toPrecision(12));chart.append(svg('line',{x1:L,x2:W-R,y1:y(p),y2:y(p),class:'grid'}),svg('text',{x:L-7,y:y(p)+4,'text-anchor':'end'},pct(p)));}quotaTimeAxis(chart,{from,to,T,H,B},x);
+function samePlotPoints(a,b){
+ if(a===b)return true;
+ if(!a||a.length!==b.length)return false;
+ for(let i=0;i<a.length;i++){
+  const x=a[i],y=b[i];
+  if(x.at!==y.at||x.remaining_percent!==y.remaining_percent||x.used_percent!==y.used_percent||x.resets_at!==y.resets_at||x.stale!==y.stale||x.segment!==y.segment)return false;
+ }
+ return true;
+}
+function draw(force=false){
+ if(state.drag||!state.data)return;
+ const d=state.data,from=stamp(d.from),to=stamp(d.to),s=selected(d),points=s?.points||[],axis=$('axis').value;
+ const W=Math.max(280,Math.round($('plot').clientWidth)),H=300,L=60,R=23,T=22,B=48;
+ const signature=JSON.stringify([s?.id,s?.window_minutes,s?.limit_name,state.settings.window,axis,$('scale').value,from,to,W,state.forecastHours,state.forecastRange]);
+ if(!force&&signature===state.plotSignature&&samePlotPoints(state.plotPoints,points))return;
+ state.plotSignature=signature;
+ state.plotPoints=points;
+ $('seriesNote').textContent=s?[s.limit_name||s.bucket,s.window==='secondary'?'次周期':'主周期',fmt(s.window_minutes)+' 分钟',points.length+' 条快照','重置或分段变化时断线'].join(' · '):'该周期未记录；主、次周期独立，不使用其他周期替代。';if(!points.length){$('plot').className='empty';$('plot').textContent=s?'所选时间范围暂无额度快照。额度记录上报后会自动显示。':'该周期未记录。额度记录上报后会自动显示。';return;}$('plot').className='';const values=points.filter(p=>p[axis]!=null&&Number.isFinite(Number(p[axis]))).map(p=>Number(p[axis]));let low=values.reduce((n,v)=>Math.min(n,v),Infinity),high=values.reduce((n,v)=>Math.max(n,v),-Infinity);if(!values.length){low=0;high=100;}if($('scale').value==='full'){low=Math.min(0,low);high=Math.max(100,high);}else{const pad=Math.max(.2,(high-low)*.1);low-=pad;high+=pad;}const rough=(high-low)/5,power=10**Math.floor(Math.log10(rough)),tick=[1,2,5,10].find(n=>n*power>=rough)*power,ymin=Math.floor(low/tick)*tick,ymax=Math.ceil(high/tick)*tick;$('seriesNote').textContent+=' · 纵轴 '+pct(ymin)+'–'+pct(ymax);const chart=svg('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':(s.limit_name||s.bucket)+'额度阶梯曲线，'+points.length+'条快照'}),x=t=>L+(t-from)/(to-from)*(W-L-R),y=p=>T+(ymax-p)/(ymax-ymin)*(H-T-B);for(let i=0;i<=Math.round((ymax-ymin)/tick);i++){const p=Number((ymin+i*tick).toPrecision(12));chart.append(svg('line',{x1:L,x2:W-R,y1:y(p),y2:y(p),class:'grid'}),svg('text',{x:L-7,y:y(p)+4,'text-anchor':'end'},pct(p)));}quotaTimeAxis(chart,{from,to,T,H,B},x);
 let path='',prev=null;const dots=[];for(const p of points){const value=Number(p[axis]);if(p[axis]==null||!Number.isFinite(value)){prev=null;continue;}const px=x(stamp(p.at)),py=y(value),same=prev&&String(prev.segment)===String(p.segment);if(!p.stale)path+=(same?' H '+px+' V '+py:' M '+px+' '+py);const info=when(p.at)+' · 已用 '+pct(p.used_percent)+' · 剩余 '+pct(p.remaining_percent)+' · 重置 '+when(p.resets_at)+(p.stale?' · 短时回退，仅记录，不参与估算':''),dot=svg('circle',{cx:px,cy:py,r:2.5,class:'quota-dot'+(p.stale?' stale':''),tabindex:-1,'aria-label':info});dot.append(svg('title',{},info));dot.onpointerenter=dot.onfocus=()=>{$('pointInfo').textContent=info;};dots.push(dot);if(!p.stale)prev=p;}chart.append(svg('path',{d:path,class:'quota-line'}));chart.append(...dots);bindQuotaPointKeyboard(chart,dots);bindQuotaSelection(chart,{from,to,W,H,L,R,T,B});$('plot').replaceChildren(chart);}
 function table(id,rows,width){const body=$(id);body.replaceChildren(...(rows.length?rows.map(cells=>{const tr=node('tr');for(const text of cells)tr.append(node('td',text));return tr;}):[(()=>{const tr=node('tr'),td=node('td','暂无可用依据');td.colSpan=width;tr.append(td);return tr;})()]));}
-function countdown(){const latest=state.data&&selected(state.data)?state.data.latest:null,reset=stamp(latest?.resets_at);if(!Number.isFinite(reset)||reset<=0){$('countdown').textContent='未知';return;}const seconds=Math.ceil((reset-Date.now())/1000);$('countdown').textContent=seconds<=0?'已到重置时间':Math.floor(seconds/86400)+'天 '+Math.floor(seconds%86400/3600)+'时 '+Math.floor(seconds%3600/60)+'分';}
+function countdown(){const latest=state.data?.latest,reset=stamp(latest?.resets_at);if(!Number.isFinite(reset)||reset<=0){setText('countdown','未知');return;}const seconds=Math.ceil((reset-Date.now())/1000);setText('countdown',seconds<=0?'已到重置时间':Math.floor(seconds/86400)+'天 '+Math.floor(seconds%86400/3600)+'时 '+Math.floor(seconds%3600/60)+'分');}
 function compactTokens(n){if(n==null||!Number.isFinite(Number(n)))return '—';const value=Number(n);return value>=1e8?fmt(value/1e8)+' 亿':value>=1e4?fmt(value/1e4)+' 万':fmt(value);}
 function mixPercent(ratio){if(ratio==null||!Number.isFinite(Number(ratio)))return '—';const percent=Number(ratio)*100;return percent>0&&percent<.01?'<0.01%':fmt(percent)+'%';}
 function percentNumber(n){return n==null||!Number.isFinite(Number(n))?'—':pf.format(Number(n));}
@@ -388,8 +528,8 @@ function render(d){
  const list=d.series||[];if(list.length&&!list.some(s=>s.bucket===state.settings.bucket)){state.settings.bucket=(selected(d)||list[0]).bucket;save();}
  for(const s of list)option($('bucket'),s.bucket,s.limit_name?s.bucket+' · '+s.limit_name:s.bucket);$('bucket').value=state.settings.bucket;for(const m of d.rules?.models||[])option($('model'),m.model);syncTierOptions();
  const s=selected(d),latest=s?d.latest:null,e=d.estimate||{},target=e.target||{},mix=target.mix||e.mix||{},model=target.model??state.settings.model,tier=target.tier??state.settings.tier;
- $('remaining').textContent=pct(latest?.remaining_percent);$('used').textContent=s?'（已用 '+pct(latest?.used_percent)+(latest?.expired?' · 快照已过期':'')+'）':'该周期未记录';$('period').textContent=latest?fmt(latest.window_minutes??s?.window_minutes)+' 分钟':'未知';$('plan').textContent=latest&&s?[latest.plan_type,s.window==='secondary'?'次周期':'主周期'].filter(Boolean).join(' · '):'';$('latestAt').textContent=when(latest?.at);$('resetAt').textContent=when(latest?.resets_at);countdown();
- $('history').textContent=(d.pending_files?'历史补读中：'+fmt(d.pending_files)+' 个文件':'历史补读完成')+' · '+fmt(d.files)+' 个日志文件'+(d.history_error?' · 持久化异常':d.history_path?' · 历史持久化已启用':' · 未提供持久化位置');$('history').title=d.history_path||'';message('notice',[d.pending_files?'范围尚未加载完整：历史补读中，曲线与容量估计仍会变化。':'',d.history_error?'历史持久化异常：'+d.history_error:'']);$('contextWarning').classList.toggle('hidden',state.settings.context!=='api_assumption');
+ $('remaining').textContent=pct(latest?.remaining_percent);$('used').textContent=latest?'（已用 '+pct(latest?.used_percent)+(latest?.expired?' · 快照已过期':'')+'）':s?'当前范围无快照':'该周期未记录';$('period').textContent=latest?fmt(latest.window_minutes??s?.window_minutes)+' 分钟':'未知';$('plan').textContent=latest&&s?[latest.plan_type,s.window==='secondary'?'次周期':'主周期'].filter(Boolean).join(' · '):'';$('latestAt').textContent=when(latest?.at);$('resetAt').textContent=when(latest?.resets_at);countdown();
+ $('history').textContent=(d.pending_files?'历史补读中：'+fmt(d.pending_files)+' 个文件':'历史补读完成')+' · '+fmt(d.files)+' 个日志文件'+(d.history_error?' · 持久化异常':d.history_path?' · 历史持久化已启用':' · 未提供持久化位置');$('history').title=d.history_path||'';message('notice',[d.calculation_pending_files?'计算范围内的日志仍在补读，当前估算会随补读更新。':'',d.history_error?'历史持久化异常：'+d.history_error:'']);$('contextWarning').classList.toggle('hidden',state.settings.context!=='api_assumption');
  $('actualQuery').textContent='当前估算：'+model+' · '+tierName(tier)+(target.speed_multiplier>1?' · 速度倍率 '+fmt(target.speed_multiplier)+'×':'')+(target.allowance_weight?' · 订阅扣量约 1/3':'')+' · '+(state.settings.basis==='credits'?'购买积分':'订阅内含额度')+' · '+(state.settings.context==='api_assumption'?'API 长上下文假设':'Codex 标准积分');
  $('estimateStatus').textContent={insufficient:'等待额度变化',provisional:'暂定估算',estimated:'已有估算'}[e.status]||'等待样本';
  $('fullCapacity').textContent=compactTokens(target.total_tokens_full);$('remainingCapacity').textContent=compactTokens(target.total_tokens_remaining);
@@ -397,16 +537,113 @@ function render(d){
  const count=mix.responses??0,minimum=mix.min_responses??10,hasMix=count>0&&mix.source!=='insufficient',fallback=mix.fallback||mix.source==='fallback';
  if(!hasMix){$('mixSource').textContent='比例来源：尚无可用真实响应；等待记录积累，不显示假定容量。';}else{$('mixSource').textContent='比例来源：'+(mix.model||model)+(fallback?'（回退参考）':'（目标模型）')+' · '+fmt(count)+' 条真实响应 · 非缓存 '+mixPercent(mix.non_cached_ratio)+' / 缓存 '+mixPercent(mix.cached_ratio)+' / 输出 '+mixPercent(mix.output_ratio);}
  if(hasMix)$('mixSource').append(node('span',' · 参考样本 '+when(mix.from)+' — '+when(mix.to),'muted'));
- const caveats=['混合 token 包含缓存输入、非缓存输入与输出；结果是估计，不是官方额度保证。'];if(hasMix&&!mix.sufficient)caveats.unshift('少样本：参考记录尚未满足 '+fmt(minimum)+' 条，比例与容量仍待积累。');if(fallback)caveats.unshift('目标模型样本不足，当前借用 '+(mix.model||'其他模型')+' 的真实比例，并按所选模型与速度重计价。');if(e.status==='insufficient')caveats.unshift('有效额度百分点变化不足，暂无法推算容量。');$('capacityCaveat').textContent=caveats.join(' ');
- $('fullCreditsHero').textContent=fmtCredit(e.full_credits);$('remainingCreditsHero').textContent=fmtCredit(e.remaining_credits);$('usedCreditsHero').textContent=' 已用约 '+fmtCredit(e.used_credits)+' 等效积分。'+(e.unpriced_responses>0?' 含 '+fmt(e.unpriced_responses)+' 条未计价响应，估计依据尚不完整。':'');$('creditsValue').textContent=[e.full_credits,e.used_credits,e.remaining_credits].map(fmtCredit).join(' / ');$('creditRange').textContent='满额等效积分估计区间 '+fmtCredit(e.full_low)+' – '+fmtCredit(e.full_high);const cost=target.credits_per_million_mixed_tokens??e.credits_per_million_mixed_tokens;$('mixedCost').textContent='每百万混合 token 等效积分 '+fmtCredit(cost);
+ const caveats=['等效积分按本机记录估算。百分比图上的选区只影响耗尽预测。'];if(hasMix&&!mix.sufficient)caveats.unshift('少样本：参考记录尚未满足 '+fmt(minimum)+' 条，比例与容量仍待积累。');if(fallback)caveats.unshift('目标模型样本不足，当前借用 '+(mix.model||'其他模型')+' 的真实比例，并按所选模型与速度重计价。');if(e.unpriced_responses)caveats.unshift('有未计价响应，估计可能偏低。');$('capacityCaveat').textContent=caveats.join(' ');
+ $('fullCreditsHero').textContent=fmtCredit(e.full_credits);$('remainingCreditsHero').textContent=fmtCredit(e.remaining_credits);$('creditsValue').textContent=[e.full_credits,e.used_credits,e.remaining_credits].map(fmtCredit).join(' / ');$('creditRange').textContent='满额等效积分估计区间 '+fmtCredit(e.full_low)+' – '+fmtCredit(e.full_high);const cost=target.credits_per_million_mixed_tokens??e.credits_per_million_mixed_tokens;$('mixedCost').textContent='每百万混合 token 等效积分 '+fmtCredit(cost);
  $('mixDetail').textContent='比例参考模型 '+(mix.model||'—')+' · '+fmt(count)+' 条响应 · 非缓存 '+fmt(mix.non_cached)+' / 缓存 '+fmt(mix.cached)+' / 输出 '+fmt(mix.output)+' token · 混合总量 '+fmt(mix.total)+' · 长上下文响应 '+fmt(mix.long_context_responses);
  $('sampleInfo').textContent='校准样本覆盖时间（各段独立取样） '+when(e.from)+' — '+when(e.to)+' · '+fmt(e.intervals)+' 个有效区间 · '+percentNumber(e.delta_percent)+' 个百分点 · 对应 '+fmtCredit(e.credits)+' 等效积分 · 已计价 '+fmt(e.priced_responses)+' / 未计价 '+fmt(e.unpriced_responses)+' 响应 · 未知服务层 '+fmt(e.unknown_tier_responses)+' · 长上下文 '+fmt(e.long_context_responses);message('estimateNotes',[(e.status==='insufficient'?'有效额度变化不足，等待更多百分点后再估计；真实额度曲线仍可查看。':''),...(e.notes||[])]);
- const sig=JSON.stringify([e.model_breakdown,d.changes]);if(sig!==state.tableSignature){state.tableSignature=sig;table('modelsBody',(e.model_breakdown||[]).map(m=>[m.model+' · '+tierName(m.service_tier),fmt(m.responses),fmt(m.input),fmt(m.cached),fmt(m.output),m.unpriced>0?(m.unpriced>=m.responses?'未计价':'≈'+fmtCredit(m.credits)+'（部分）'):fmtCredit(m.credits),fmt(m.long_context_responses)+' / '+fmt(m.unpriced)]),7);table('changesBody',(d.changes||[]).map(c=>[when(c.at),pct(c.from_percent)+' → '+pct(c.to_percent)+(c.excluded_from_calibration?'（起始区间，不参与校准）':''),percentNumber(c.delta_percent),c.unpriced_responses>0?(c.priced_responses>0?'≈'+fmtCredit(c.credits)+'（部分）':'未计价'):fmtCredit(c.credits),c.excluded_from_calibration?'已排除':fmtCredit(c.full_credits),fmt(c.priced_responses)+' / '+fmt(c.unpriced_responses)]),6);}
+ if($('evidence').open)renderEvidence(d);
  const rules=d.rules||{};$('rulesNote').textContent='规则日期：'+(rules.as_of||'—')+'。'+(rules.context_note||'');
  const fallbacks=(rules.tier_fallbacks||[]).map(r=>r.model+' · ultra fast → '+tierName(r.tier)+' · '+when(r.from)+(r.to?' 至 '+when(r.to):' 起'));
  if(fallbacks.length)$('rulesNote').append(node('div','本地档位回退规则 · '+fallbacks.join(' / '),'muted'));
  const sourceSig=JSON.stringify(rules.sources);if($('sources').signature!==sourceSig){$('sources').signature=sourceSig;$('sources').replaceChildren(...(rules.sources||[]).filter(s=>/^https:\/\//.test(s.url||'')).map(s=>{const a=node('a',s.title||'官方规则来源');a.href=s.url;a.target='_blank';a.rel='noopener noreferrer';return a;}));}$('updated').textContent='数据更新时间 '+when(d.updated_at)+' · 每 2 秒检查变化 · 暂停显示不停止后台采集';renderForecast(d.forecast);draw();drawCapacityHistory();
 }
-async function refresh(){if(state.busy||state.paused||state.drag||document.hidden)return;state.busy=true;const version=state.version,controller=new AbortController();state.controller=controller;const timeout=setTimeout(()=>controller.abort(),20000);try{syncRange();const forecast=forecastRange(),query=new URLSearchParams({...state.settings,from:new Date(state.from).toISOString(),to:new Date(state.to).toISOString(),record_from:new Date(state.record.from).toISOString(),record_to:new Date(state.record.to).toISOString(),forecast_from:new Date(forecast[0]).toISOString(),forecast_to:new Date(forecast[1]).toISOString(),view}),scope=version+'|'+query,changeResponse=await fetch('/api/changes?'+new URLSearchParams({page:'quota',view,only:'quota'}),{cache:'no-store',signal:controller.signal});if(!changeResponse.ok)throw new Error('HTTP '+changeResponse.status);const changes=await changeResponse.json();if(version!==state.version||state.paused||document.hidden)return;const revision=changes.quota_revision;if(typeof revision!=='string')throw new Error('无效变化版本');if(!changes.view_expired&&state.data&&state.acceptedScope===scope&&state.acceptedRevision===revision){$('connection').textContent=state.data.pending_files?'历史补读中 · 2 秒检查':'本地额度 · 2 秒检查';$('connection').classList.remove('bad');return;}const response=await fetch('/api/quota?'+query,{cache:'no-store',signal:controller.signal});if(!response.ok)throw new Error('HTTP '+response.status);const d=await response.json();if(version!==state.version||state.paused||document.hidden)return;state.data=d;render(d);$('connection').textContent=d.pending_files?'历史补读中 · 2 秒刷新':'本地额度 · 2 秒刷新';$('connection').classList.remove('bad');state.acceptedScope=scope;state.acceptedRevision=revision;}catch(e){if(version===state.version&&!state.paused&&!document.hidden){$('connection').textContent='读取失败 · 自动重试（'+e.message+'）';$('connection').classList.add('bad');if(!state.data){$('plot').className='empty';$('plot').textContent='暂时无法读取额度记录；请等待自动重试。';}}}finally{clearTimeout(timeout);state.busy=false;if(state.controller===controller)state.controller=null;if(version!==state.version&&!state.paused&&!document.hidden)queueMicrotask(refresh);}}
-$('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.paused?'恢复显示':'暂停显示';$('connection').textContent=state.paused?'显示已暂停 · 后台仍采集':'等待刷新';if(state.paused){state.version++;state.controller?.abort();}else refresh();};document.addEventListener('visibilitychange',()=>{if(document.hidden){state.version++;state.controller?.abort();}else refresh();});window.addEventListener('pagehide',()=>state.controller?.abort());let resizeFrame;window.addEventListener('resize',()=>{cancelAnimationFrame(resizeFrame);resizeFrame=requestAnimationFrame(()=>{draw(true);drawCapacityHistory(true);});});$('contextWarning').classList.toggle('hidden',state.settings.context!=='api_assumption');syncRange();setInterval(()=>{countdown();refresh();},2000);refresh();
+$('evidence').ontoggle=()=>{if($('evidence').open&&state.data&&!calculation.waiting)renderEvidence(state.data);};
+function renderEvidence(d){
+ const e=d.estimate;
+ const sig=JSON.stringify([e.model_breakdown,d.changes]);
+ if(sig===state.tableSignature)return;
+ state.tableSignature=sig;
+ table('modelsBody',(e.model_breakdown||[]).map(m=>[
+  m.model+' · '+tierName(m.service_tier),fmt(m.responses),fmt(m.input),fmt(m.cached),fmt(m.output),
+  m.unpriced>0?(m.unpriced>=m.responses?'未计价':'≈'+fmtCredit(m.credits)+'（部分）'):fmtCredit(m.credits),
+  fmt(m.long_context_responses)+' / '+fmt(m.unpriced)]),7);
+ table('changesBody',(d.changes||[]).map(c=>[
+  when(c.at),pct(c.from_percent)+' → '+pct(c.to_percent)+(c.excluded_from_calibration?'（起始区间，不参与校准）':''),
+  percentNumber(c.delta_percent),c.unpriced_responses>0?(c.priced_responses>0?'≈'+fmtCredit(c.credits)+'（部分）':'未计价'):fmtCredit(c.credits),
+  c.excluded_from_calibration?'已排除':fmtCredit(c.full_credits),fmt(c.priced_responses)+' / '+fmt(c.unpriced_responses)]),6);
+}
+async function readQuotaJSON(url,signal){
+ const response=await fetch(url,{cache:'no-store',signal});
+ if(!response.ok)throw new Error('HTTP '+response.status);
+ return response.json();
+}
+async function refresh(){
+ if(state.busy||state.paused||state.drag||document.hidden)return;
+ state.busy=true;
+ const version=state.version,controller=new AbortController(),signal=controller.signal;
+ const obsolete=()=>version!==state.version||state.paused||document.hidden;
+ state.controller=controller;
+ const timeout=setTimeout(()=>controller.abort(),20000);
+ try{
+  syncRange();
+  const forecast=forecastRange();
+  const query=new URLSearchParams({...state.settings,from:new Date(state.from).toISOString(),to:new Date(state.to).toISOString(),
+   record_from:new Date(state.record.from).toISOString(),record_to:new Date(state.record.to).toISOString(),
+   forecast_from:new Date(forecast[0]).toISOString(),forecast_to:new Date(forecast[1]).toISOString(),view});
+  const scope=version+'|'+query;
+  const unchanged=state.data&&state.acceptedScope===scope;
+  if(unchanged){
+   const changes=await readQuotaJSON('/api/changes?'+new URLSearchParams({page:'quota',view,only:'quota'}),signal);
+   if(obsolete())return;
+   if(!changes.view_expired&&typeof changes.quota_revision==='string'&&state.acceptedRevision===changes.quota_revision){
+    if($('connection').classList.contains('bad'))requestStatus();
+    setText('connection',state.data.pending_files?'历史补读中 · 2 秒检查':'本地额度 · 2 秒检查');
+    $('connection').classList.remove('bad');
+    return;
+   }
+  }
+  const d=await readQuotaJSON('/api/quota?'+query,signal);
+  if(obsolete())return;
+  for(const field of ['from','to','record_from','record_to']){
+   if(stamp(d[field])!==stamp(query.get(field)))throw new Error('返回的时间范围不匹配');
+  }
+  if(!d.estimate||typeof d.quota_revision!=='string')throw new Error('缺少额度结果或版本');
+  state.data=d;
+  const requestedTier=state.settings.tier;
+  syncTierOptions();
+  if(requestedTier!==state.settings.tier){invalidate();return;}
+  render(d);
+  showCalculation(d);
+  state.acceptedScope=scope;
+  state.acceptedRevision=d.quota_revision;
+  setText('connection',d.pending_files?'历史补读中 · 2 秒检查':'本地额度 · 2 秒检查');
+  $('connection').classList.remove('bad');
+ }catch(e){
+  if(!obsolete()){
+   const problem=signal.aborted?'请求超时':e.message;
+   setText('connection','读取失败 · 自动重试（'+problem+'）');
+   $('connection').classList.add('bad');
+   requestStatus(problem);
+  }
+ }finally{
+  clearTimeout(timeout);
+  state.busy=false;
+  if(state.controller===controller)state.controller=null;
+  if(version!==state.version&&!state.paused&&!document.hidden)queueMicrotask(refresh);
+ }
+}
+$('pause').onclick=()=>{
+ state.paused=!state.paused;
+ $('pause').textContent=state.paused?'恢复显示':'暂停显示';
+ $('connection').textContent=state.paused?'显示已暂停 · 后台仍采集':'等待刷新';
+ requestStatus();
+ if(state.paused){state.version++;state.controller?.abort();}else refresh();
+};
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden){state.version++;state.controller?.abort();}else refresh();
+});
+window.addEventListener('pagehide',()=>state.controller?.abort());
+let resizeFrame;
+window.addEventListener('resize',()=>{
+ cancelAnimationFrame(resizeFrame);
+ resizeFrame=requestAnimationFrame(()=>{
+  if(!calculation.waiting)draw(true);
+  if(!calculation.historyWaiting)drawCapacityHistory(true);
+ });
+});
+$('contextWarning').classList.toggle('hidden',state.settings.context!=='api_assumption');
+syncRange();
+requestStatus();
+setInterval(()=>{if(!document.hidden&&!state.paused){countdown();refresh();}},2000);
+refresh();
 </script></body></html>

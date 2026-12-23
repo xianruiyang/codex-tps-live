@@ -251,7 +251,8 @@ type liveMonitor struct {
 	familyViews          map[string]liveFamilyRequest
 	familyReady          bool
 	changeEpoch          string
-	changePaths          []string
+	fileChanges          liveChangeSet[liveViewFileStamp]
+	trendChanges         liveChangeSet[liveTrendPollStamp]
 	turnRevision         uint64
 	sessionViews         map[string]liveSessionCacheEntry
 }
@@ -345,7 +346,6 @@ func (m *liveMonitor) discover(now time.Time) {
 		}
 		m.familyReady = true
 	}
-	m.changePaths = nil
 	for path, found := range seen {
 		f := m.files[path]
 		if f == nil {
@@ -486,7 +486,7 @@ func (m *liveMonitor) poll() []*liveFile {
 
 // A duplicate/moved rollout represents the same conversation, never additive usage.
 func (m *liveMonitor) sessions() map[string]*liveFile {
-	byID := map[string]*liveFile{}
+	byID := make(map[string]*liveFile, len(m.files))
 	for _, f := range m.files {
 		if !f.initialized {
 			continue
@@ -618,8 +618,9 @@ func (m *liveMonitor) snapshot(window int, policies ...liveQuotaRules) liveSnaps
 			delete(m.sessionViews, id)
 		}
 	}
+	now := time.Now()
 	for _, f := range sessions {
-		result.Sessions = append(result.Sessions, m.cachedSessionView(f, time.Now(), window, sessions, rules, policy))
+		result.Sessions = append(result.Sessions, m.cachedSessionView(f, now, window, sessions, rules, policy))
 	}
 	sort.Slice(result.Sessions, func(i, j int) bool {
 		a, b := result.Sessions[i], result.Sessions[j]

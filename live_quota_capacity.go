@@ -20,7 +20,7 @@ type liveQuotaCapacityPoint struct {
 	TierFallbacks int       `json:"tier_fallback_responses,omitempty"`
 }
 
-func rollingQuotaCapacity(ctx context.Context, group *liveQuotaSeries, records []*liveQuotaRecord, rules liveQuotaRules, from, to time.Time, lookback time.Duration) liveQuotaCapacityHistory {
+func rollingQuotaCapacity(ctx context.Context, group *liveQuotaSeries, costBetween quotaCostLookup, from, to time.Time, lookback time.Duration) liveQuotaCapacityHistory {
 	history := liveQuotaCapacityHistory{LookbackSeconds: lookback.Seconds(), Points: []liveQuotaCapacityPoint{}}
 	if group == nil || from.After(to) {
 		return history
@@ -33,11 +33,6 @@ func rollingQuotaCapacity(ctx context.Context, group *liveQuotaSeries, records [
 	// Samples advance chronologically. Confirmed rollbacks stay confirmed in
 	// every later prefix. Only the first unresolved one needs a temporary replay.
 	checked, accepted := 0, 0
-	type intervalCost struct {
-		credits   float64
-		fallbacks int
-	}
-	intervalCosts := make(map[[2]time.Time]intervalCost)
 	for at := from; ; at = at.Add(step) {
 		if ctx.Err() != nil {
 			break
@@ -84,16 +79,7 @@ func rollingQuotaCapacity(ctx context.Context, group *liveQuotaSeries, records [
 				if excluded || !quotaCalibrationCompatible(point, latest) {
 					return
 				}
-				key := [2]time.Time{anchor.At, point.At}
-				cost, known := intervalCosts[key]
-				if !known {
-					credits, _, _, _, _, models := quotaUsageBetween(records, group.Bucket, anchor.At, point.At, rules)
-					cost.credits = credits
-					for _, model := range models {
-						cost.fallbacks += model.TierFallbacks
-					}
-					intervalCosts[key] = cost
-				}
+				cost := costBetween(anchor.At, point.At)
 				if cost.credits > 0 {
 					credits += cost.credits
 					result.TierFallbacks += cost.fallbacks

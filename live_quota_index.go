@@ -9,9 +9,54 @@ import (
 // Quota requests share an ordered index. Collection only publishes immutable
 // records under the monitor lock; sorting and classification use a separate lock.
 type liveQuotaIndex struct {
-	mu      sync.Mutex
-	records []*liveQuotaRecord
-	groups  map[string]*liveQuotaSeries
+	mu       sync.Mutex
+	records  []*liveQuotaRecord
+	groups   map[string]*liveQuotaSeries
+	revision uint64
+	costs    *quotaIntervalCache
+}
+
+type quotaIntervalCost struct {
+	credits                                    float64
+	priced, unpriced, unknown, long, fallbacks int
+	models                                     []liveQuotaModelCost
+}
+
+// Only the most recent query's completed intervals are retained. The key uses
+// both exact endpoints, never a range length or a rounded percentage. Neither
+// the selected target model nor the chart viewport sets past response prices.
+type quotaIntervalCache struct {
+	bucket  string
+	pricing livePricingKey
+	through time.Time
+	entries map[[2]time.Time]quotaIntervalCost
+}
+
+type quotaCostLookup func(from, to time.Time) quotaIntervalCost
+
+func (c *quotaIntervalCache) lookup(previous *quotaIntervalCache, records []*liveQuotaRecord, rules liveQuotaRules) quotaCostLookup {
+	if previous != nil && (previous.bucket != c.bucket || previous.pricing != c.pricing) {
+		previous = nil
+	}
+	return func(from, to time.Time) quotaIntervalCost {
+		key := [2]time.Time{from, to}
+		if cost, ok := c.entries[key]; ok {
+			return cost
+		}
+		var cost quotaIntervalCost
+		var found bool
+		if previous != nil {
+			cost, found = previous.entries[key]
+		}
+		if !found {
+			cost = quotaUsageBetween(records, c.bucket, from, to, rules)
+		}
+		c.entries[key] = cost
+		if to.After(c.through) {
+			c.through = to
+		}
+		return cost
+	}
 }
 
 // Called under m.mu. Until a quota page is opened there is no secondary index.
@@ -48,6 +93,13 @@ func (idx *liveQuotaIndex) update(seed []*liveQuotaRecord, changes map[string]*l
 		if first.IsZero() || r.At.Before(first) {
 			first = r.At
 		}
+	}
+	idx.revision++
+	// Appends after the last priced endpoint cannot affect any cached cost.
+	// Backfill, a same-time peer or a pricing correction can. Never mutate a
+	// published map: an earlier request may still be reading it without the lock.
+	if idx.costs != nil && !first.After(idx.costs.through) {
+		idx.costs = nil
 	}
 	start := sort.Search(len(idx.records), func(i int) bool { return !idx.records[i].At.Before(first) })
 	ordered := idx.records[:start]

@@ -12,7 +12,7 @@ import (
 // Only reader checkpoints and metadata enter change detection, never response
 // arrays or the poll timestamp. Idle polls must keep the same revision.
 type liveViewFileStamp struct {
-	Session                        *liveSession
+	Session                        uint64
 	Offset, Size, Modified         int64
 	LoadedSince                    time.Time
 	LoadedWindow, Pending          int
@@ -21,11 +21,11 @@ type liveViewFileStamp struct {
 }
 
 func viewFileStamp(f *liveFile) liveViewFileStamp {
-	return liveViewFileStamp{f.session, f.offset, f.size, f.modified.UnixNano(), f.loadedSince, f.loadedWindow, f.pendingBytes, f.initialized, f.hasEarlier, f.backfill != nil, f.archived, f.dropping}
+	return liveViewFileStamp{f.session.instance, f.offset, f.size, f.modified.UnixNano(), f.loadedSince, f.loadedWindow, f.pendingBytes, f.initialized, f.hasEarlier, f.backfill != nil, f.archived, f.dropping}
 }
 
 type liveViewTierStamp struct {
-	Session  *liveSession
+	Session  uint64
 	Settings int
 	Tier     string
 	Indexing bool
@@ -33,7 +33,7 @@ type liveViewTierStamp struct {
 
 func viewTierStamp(s *liveSession, sessions map[string]*liveFile) liveViewTierStamp {
 	if root := liveTierRoot(s, sessions); root != nil {
-		return liveViewTierStamp{root.session, len(root.session.serviceTiers), root.session.serviceTier, root.offset < root.size}
+		return liveViewTierStamp{root.session.instance, len(root.session.serviceTiers), root.session.serviceTier, root.offset < root.size}
 	}
 	return liveViewTierStamp{}
 }
@@ -120,13 +120,59 @@ func liveChangeHash(values ...any) string {
 	return strconv.FormatUint(h.Sum64(), 36)
 }
 
+// Compare typed checkpoints under m.mu. Idle polls need neither sorted paths
+// nor a formatted copy of every checkpoint. Each page observes its own set.
+type liveChangeSet[T comparable] struct {
+	stamps   map[string]T
+	revision uint64
+}
+
+func (c *liveChangeSet[T]) update(files map[string]*liveFile, stamp func(*liveFile) T) uint64 {
+	if c.stamps == nil {
+		c.stamps = make(map[string]T, len(files))
+	}
+	for key, f := range files {
+		value := stamp(f)
+		if old, ok := c.stamps[key]; !ok || old != value {
+			c.stamps[key] = value
+			c.revision++
+		}
+	}
+	// Insertions are already reflected, so a size difference means removals.
+	if len(c.stamps) != len(files) {
+		for key := range c.stamps {
+			if files[key] == nil {
+				delete(c.stamps, key)
+			}
+		}
+		c.revision++
+	}
+	return c.revision
+}
+
+type liveTrendPollStamp struct {
+	path          string
+	session       uint64
+	trend, timing uint64
+	count         int
+}
+
+func (m *liveMonitor) quotaRevisionLocked(now time.Time, pending, calcPending int) string {
+	if m.changeEpoch == "" {
+		m.changeEpoch = strconv.FormatInt(now.UnixNano(), 36)
+	}
+	quota := liveChangeHash(m.changeEpoch, pending, calcPending, m.discovered.IsZero())
+	if m.quota != nil {
+		m.quota.advanceClock(now.Unix())
+		quota = liveChangeHash(quota, m.quota.revision, m.quota.clockRevision, len(m.quota.records), len(m.quota.waitingTier), m.quota.errorText)
+	}
+	return quota
+}
+
 func (m *liveMonitor) changes(id, page, view string, quotaOnly bool) liveChanges {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
-	if m.changeEpoch == "" {
-		m.changeEpoch = strconv.FormatInt(now.UnixNano(), 36)
-	}
 	// Lightweight polling keeps a visible chart's existing history lease alive.
 	// A new or changed range still registers through its normal data endpoint.
 	viewExpired := false
@@ -156,65 +202,53 @@ func (m *liveMonitor) changes(id, page, view string, quotaOnly bool) liveChanges
 			calcPending++
 		}
 	}
-	quota := liveChangeHash(m.changeEpoch, pending, calcPending, m.discovered.IsZero())
-	if m.quota != nil {
-		m.quota.advanceClock(now.Unix())
-		quota = liveChangeHash(quota, m.quota.revision, m.quota.clockRevision, len(m.quota.records), len(m.quota.waitingTier), m.quota.errorText)
+	if page == "quota" && m.discovered.IsZero() {
+		pending++
+		calcPending++
 	}
+	quota := m.quotaRevisionLocked(now, pending, calcPending)
 	out := liveChanges{ViewExpired: viewExpired, Session: "missing", Quota: quota, Time: now}
 	if quotaOnly {
 		return out
 	}
 	out.Capture = m.captureStatus
-	paths := m.changePaths
-	if len(paths) != len(m.files) {
-		paths = make([]string, 0, len(m.files))
-		for path := range m.files {
-			paths = append(paths, path)
-		}
-		sort.Strings(paths)
-		m.changePaths = paths
-	}
-	h := fnv.New64a()
+	var revision uint64
 	var selected map[string]*liveFile
 	var lastEvidence time.Time
 	if page == "trends" {
 		selected = m.sessions()
-	}
-	for _, path := range paths {
-		f := m.files[path]
-		if page == "trends" {
+		revision = m.trendChanges.update(selected, func(f *liveFile) liveTrendPollStamp {
 			// A tool message can be megabytes long without adding any points.
 			// Refresh only for responses, metadata, protocol evidence or load state.
 			s := f.session
-			if selected[s.ID] == f {
-				thread := m.timings.threads[s.ID]
-				count := sort.Search(len(thread), func(i int) bool { return thread[i].at.After(s.UpdatedAt) })
-				fmt.Fprintf(h, "%s\x00%p/%d/%d/%d\x00", path, s, s.trendRevision, m.timings.threadRevisions[s.ID], count)
-				lastEvidence = maxTime(lastEvidence, s.UpdatedAt)
-			}
-		} else {
-			fmt.Fprintf(h, "%s\x00%v\x00", path, viewFileStamp(f))
-		}
+			thread := m.timings.threads[s.ID]
+			count := sort.Search(len(thread), func(i int) bool { return thread[i].at.After(s.UpdatedAt) })
+			lastEvidence = maxTime(lastEvidence, s.UpdatedAt)
+			return liveTrendPollStamp{f.path, s.instance, s.trendRevision, m.timings.threadRevisions[s.ID], count}
+		})
+	} else {
+		revision = m.fileChanges.update(m.files, viewFileStamp)
 	}
 	var nameSize, nameModified int64
 	if m.names.info != nil {
 		nameSize, nameModified = m.names.info.Size(), m.names.info.ModTime().UnixNano()
 	}
-	base := liveChangeHash(m.changeEpoch, h.Sum64(), m.names.revision, nameSize, nameModified, strings.Join(m.errors, "\n"), m.discovered.IsZero())
+	base := liveChangeHash(m.changeEpoch, page == "trends", revision, m.names.revision, nameSize, nameModified, strings.Join(m.errors, "\n"), m.discovered.IsZero())
 	timing := liveChangeHash(base, m.timings.revision, m.timings.pending, m.timings.unavailable, m.timingError)
 	out.Sessions, out.Timing = timing, timing
 	if page == "trends" {
-		out.Timing = liveChangeHash(base, len(paths), pending, m.timings.orphanStampBefore(lastEvidence), m.timings.pending, m.timings.unavailable, m.timingError)
+		out.Timing = liveChangeHash(base, len(m.files), pending, m.timings.orphanStampBefore(lastEvidence), m.timings.pending, m.timings.unavailable, m.timingError)
 	}
 	if id == "" {
 		return out
 	}
-	sessions := m.sessions()
-	if f := sessions[id]; f != nil {
+	if selected == nil {
+		selected = m.sessions()
+	}
+	if f := selected[id]; f != nil {
 		// Rate-window crossings are changes; wall-clock polling itself is not.
 		rate := sessionRate30(f.session, now, len(f.session.Turns))
-		out.Session = liveChangeHash(m.changeEpoch, viewFileStamp(f), viewTierStamp(f.session, sessions), m.names.entries[id], m.timings.threadRevisions[id], m.timings.orphanStampBefore(f.session.UpdatedAt), m.timings.pending, m.timings.unavailable, m.timingError, rate)
+		out.Session = liveChangeHash(m.changeEpoch, viewFileStamp(f), viewTierStamp(f.session, selected), m.names.entries[id], m.timings.threadRevisions[id], m.timings.orphanStampBefore(f.session.UpdatedAt), m.timings.pending, m.timings.unavailable, m.timingError, rate)
 	}
 	return out
 }

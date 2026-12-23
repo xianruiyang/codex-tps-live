@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -213,10 +214,15 @@ type liveSession struct {
 	lastUsageKey        string
 	quotaPending        []liveQuotaRecord
 	trendRevision       uint64
+	instance            uint64
 }
 
+// Re-reading a file can replace a session with the same thread ID and offsets.
+// Cache its identity without keeping the old turns and responses alive.
+var liveSessionInstance atomic.Uint64
+
 func newLiveSession(id string) *liveSession {
-	return &liveSession{ID: id, turnsByID: map[string]*liveTurn{}, Turns: []*liveTurn{}, Warnings: []string{}}
+	return &liveSession{ID: id, instance: liveSessionInstance.Add(1), turnsByID: map[string]*liveTurn{}, Turns: []*liveTurn{}, Warnings: []string{}}
 }
 func (s *liveSession) agentName() string {
 	name := strings.TrimRight(s.AgentPath, "/")

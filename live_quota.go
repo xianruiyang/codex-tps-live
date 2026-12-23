@@ -159,28 +159,30 @@ type liveQuotaChange struct {
 }
 
 type liveQuotaData struct {
-	From            time.Time                 `json:"from"`
-	To              time.Time                 `json:"to"`
-	RecordFrom      time.Time                 `json:"record_from"`
-	RecordTo        time.Time                 `json:"record_to"`
-	UpdatedAt       time.Time                 `json:"updated_at"`
-	PendingFiles    int                       `json:"pending_files"`
-	Files           int                       `json:"files"`
-	HistoryPath     string                    `json:"history_path"`
-	HistoryError    string                    `json:"history_error"`
-	Series          []liveQuotaSeries         `json:"series"`
-	Selected        string                    `json:"selected_series"`
-	Latest          *liveQuotaPoint           `json:"latest"`
-	Rules           liveQuotaRules            `json:"rules"`
-	Estimate        liveQuotaEstimate         `json:"estimate"`
-	Changes         []liveQuotaChange         `json:"changes"`
-	Forecast        *liveQuotaForecast        `json:"forecast,omitempty"`
-	CapacityHistory *liveQuotaCapacityHistory `json:"capacity_history,omitempty"`
+	From                    time.Time                 `json:"from"`
+	To                      time.Time                 `json:"to"`
+	RecordFrom              time.Time                 `json:"record_from"`
+	RecordTo                time.Time                 `json:"record_to"`
+	UpdatedAt               time.Time                 `json:"updated_at"`
+	PendingFiles            int                       `json:"pending_files"`
+	CalculationPendingFiles int                       `json:"calculation_pending_files"`
+	QuotaRevision           string                    `json:"quota_revision"`
+	Files                   int                       `json:"files"`
+	HistoryPath             string                    `json:"history_path"`
+	HistoryError            string                    `json:"history_error"`
+	Series                  []liveQuotaSeries         `json:"series"`
+	Selected                string                    `json:"selected_series"`
+	Latest                  *liveQuotaPoint           `json:"latest"`
+	Rules                   liveQuotaRules            `json:"rules"`
+	Estimate                liveQuotaEstimate         `json:"estimate"`
+	Changes                 []liveQuotaChange         `json:"changes"`
+	Forecast                *liveQuotaForecast        `json:"forecast,omitempty"`
+	CapacityHistory         *liveQuotaCapacityHistory `json:"capacity_history,omitempty"`
 }
 
 func quotaRate(model string) (liveQuotaModelRate, bool) {
 	for _, rate := range liveQuotaModelRates {
-		if model == rate.Model || (strings.HasPrefix(model, rate.Model+"-20") && len(model) == len(rate.Model)+11) {
+		if model == rate.Model || (len(model) == len(rate.Model)+11 && strings.HasPrefix(model, rate.Model+"-20")) {
 			return rate, true
 		}
 	}
@@ -250,13 +252,16 @@ func quotaCost(u liveQuotaUsage, rules liveQuotaRules, at time.Time) (cost float
 	if !ok {
 		return 0, false, long
 	}
+	return quotaTokenCost(u.Tokens, rate, multiplier, weight, rules.Context), true, long
+}
+
+func quotaTokenCost(t liveTokens, rate liveQuotaModelRate, multiplier, weight float64, context string) float64 {
 	inputMultiplier, outputMultiplier := 1.0, 1.0
-	if long && rules.Context == "api_assumption" {
+	if t.Input > 272000 && context == "api_assumption" {
 		// This optional scenario is API guidance, not a confirmed Codex credit rule.
 		inputMultiplier, outputMultiplier = 2, 1.5
 	}
-	cost = (float64(u.Tokens.Input-u.Tokens.Cached)*rate.Input*inputMultiplier + float64(u.Tokens.Cached)*rate.Cached*inputMultiplier + float64(u.Tokens.Output)*rate.Output*outputMultiplier) * multiplier * weight / 1e6
-	return cost, true, long
+	return (float64(t.Input-t.Cached)*rate.Input*inputMultiplier + float64(t.Cached)*rate.Cached*inputMultiplier + float64(t.Output)*rate.Output*outputMultiplier) * multiplier * weight / 1e6
 }
 
 func quotaRules(r *http.Request) liveQuotaRules {
@@ -302,69 +307,93 @@ func quotaTargetMix(target liveQuotaTarget, records []*liveQuotaRecord, bucket s
 	// prefer whichever of Astra and Sol has more actual records in this range.
 	// A small sample remains visible as provisional; never invent a fixed mix.
 	targetModel := target.Model
-	if rate, ok := quotaRate(targetModel); ok {
+	rate, known := quotaRate(targetModel)
+	plan = strings.ToLower(strings.TrimSpace(plan))
+	multiplier, speedOK := quotaSpeedMultiplier(rate, target.Tier, rules, asOf, plan)
+	weight, weightOK := quotaAllowanceWeight(rate, rules, plan)
+	valid := known && speedOK && weightOK
+	if known {
 		targetModel = rate.Model
-		plan = strings.ToLower(strings.TrimSpace(plan))
-		if multiplier, priced := quotaSpeedMultiplier(rate, target.Tier, rules, asOf, plan); priced {
+		if speedOK {
 			target.Multiplier = quotaPointer(multiplier)
 		}
-		if weight, priced := quotaAllowanceWeight(rate, rules, plan); priced && weight != 1 {
+		if weightOK && weight != 1 {
 			target.AllowanceWeight = quotaPointer(weight)
 		}
 	}
-	byModel := map[string][]*liveQuotaRecord{}
+
+	// Prices for the target workload are fixed at the end of the selected
+	// range. Keep context multipliers per request, without retaining samples.
+	type workload struct {
+		mix  liveQuotaMix
+		cost float64
+	}
+	var targetUsage, astra, sol workload
 	for _, record := range records {
 		if record.Bucket != bucket || record.Usage == nil {
 			continue
 		}
-		u := record.Usage
-		t := u.Tokens
+		t := record.Usage.Tokens
 		if t.Input < 0 || t.Output < 0 || t.Cached < 0 || t.Cached > t.Input || (t.Input == 0 && t.Output == 0) {
 			continue
 		}
-		model := u.Model
-		if rate, ok := quotaRate(model); ok {
-			model = rate.Model
+		model := record.Usage.Model
+		if model != targetModel {
+			if r, ok := quotaRate(model); ok {
+				model = r.Model
+			}
 		}
-		if model == targetModel || model == "gpt-6-astra" || model == "gpt-6.1-sol" {
-			byModel[model] = append(byModel[model], record)
+		var item *workload
+		switch model {
+		case "gpt-6-astra":
+			item = &astra
+		case "gpt-6.1-sol":
+			item = &sol
+		case targetModel:
+			item = &targetUsage
+		default:
+			continue
 		}
-	}
-	model := targetModel
-	if len(byModel[model]) < target.Mix.MinResponses {
-		reference := "gpt-6-astra"
-		if len(byModel["gpt-6.1-sol"]) > len(byModel[reference]) {
-			reference = "gpt-6.1-sol"
+		mix := &item.mix
+		if mix.Responses == 0 {
+			mix.From, mix.Model = record.At, model
 		}
-		if len(byModel[reference]) > 0 {
-			model = reference
-		}
-	}
-	samples := byModel[model]
-	if len(samples) == 0 {
-		return target
-	}
-	mix := liveQuotaMix{Model: model, Source: "target", Responses: len(samples), MinResponses: target.Mix.MinResponses,
-		Sufficient: len(samples) >= target.Mix.MinResponses, Fallback: model != targetModel, From: samples[0].At, To: samples[len(samples)-1].At}
-	if mix.Fallback {
-		mix.Source = "fallback"
-	}
-	cost, valid := 0.0, true
-	for _, record := range samples {
-		t := record.Usage.Tokens
+		mix.Responses++
+		mix.To = record.At
 		mix.NonCached += t.Input - t.Cached
 		mix.Cached += t.Cached
 		mix.Output += t.Output
-		// Reprice each real request, preserving its cache split and context
-		// length. Applying a long-context rule to an average would be wrong.
-		// The sample supplies token proportions. The selected range end supplies
-		// the rate for the target capacity estimate, including any promotions.
-		pricedCost, priced, long := quotaCost(liveQuotaUsage{Model: target.Model, ServiceTier: target.Tier, Tokens: t, planType: plan}, rules, asOf)
-		cost += pricedCost
-		valid = valid && priced
-		if long {
+		if t.Input > 272000 {
 			mix.LongContext++
 		}
+		if valid {
+			item.cost += quotaTokenCost(t, rate, multiplier, weight, rules.Context)
+		}
+	}
+
+	chosen := &targetUsage
+	switch targetModel {
+	case "gpt-6-astra":
+		chosen = &astra
+	case "gpt-6.1-sol":
+		chosen = &sol
+	}
+	if chosen.mix.Responses < target.Mix.MinResponses {
+		if sol.mix.Responses > astra.mix.Responses {
+			chosen = &sol
+		} else if astra.mix.Responses > 0 {
+			chosen = &astra
+		}
+	}
+	mix, cost := chosen.mix, chosen.cost
+	if mix.Responses == 0 {
+		return target
+	}
+	mix.MinResponses = target.Mix.MinResponses
+	mix.Sufficient = mix.Responses >= mix.MinResponses
+	mix.Source = "target"
+	if mix.Model != targetModel {
+		mix.Source, mix.Fallback = "fallback", true
 	}
 	mix.Total = mix.NonCached + mix.Cached + mix.Output
 	mix.NonCachedRatio = float64(mix.NonCached) / float64(mix.Total)
@@ -521,6 +550,8 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 			calcPending++
 		}
 	}
+	data.CalculationPendingFiles = calcPending
+	data.QuotaRevision = m.quotaRevisionLocked(now, data.PendingFiles, calcPending)
 	if m.quota == nil {
 		data.HistoryError = "额度记录尚未初始化"
 		m.mu.Unlock()
@@ -538,6 +569,11 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 	seed, updates := m.quota.takeIndexChanges()
 	m.mu.Unlock()
 	idx.update(seed, updates)
+	if r.Context().Err() != nil {
+		idx.mu.Unlock()
+		return data
+	}
+	prior, revision := idx.costs, idx.revision
 	records := idx.snapshot(earliest, latestEnd)
 	sharedEnd := includeHistory && recordTo.Equal(to)
 	since := from
@@ -581,7 +617,10 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 	}
 	selected := bucket + "/" + window
 	data.Selected = selected
-	if group := calcGroups[selected]; group != nil {
+	costs := &quotaIntervalCache{bucket: bucket, pricing: liveCreditCacheKey(rules), entries: make(map[[2]time.Time]quotaIntervalCost)}
+	// The point before the range can anchor a segment, never stand in for
+	// a current snapshot when there are no observations inside the range.
+	if group := calcGroups[selected]; group != nil && !group.Points[len(group.Points)-1].At.Before(from) {
 		last := group.Points[len(group.Points)-1]
 		data.Latest = &last
 		forecast := forecastQuota(group, r, from, to, calcPending)
@@ -589,7 +628,7 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 		calcStart := sort.Search(calcEnd, func(i int) bool { return !records[i].At.Before(from) })
 		calcRecords := records[calcStart:calcEnd]
 		target := quotaTargetMix(data.Estimate.Target, calcRecords, group.Bucket, data.Rules, to, last.PlanType)
-		estimate, changes := estimateQuota(group, calcRecords, data.Rules, target, from, calcPending)
+		estimate, changes := estimateQuota(group, costs.lookup(prior, calcRecords, rules), rules, target, from, calcPending)
 		data.Estimate = estimate
 		for i := len(changes) - 1; i >= 0; i-- {
 			if !changes[i].At.Before(from) {
@@ -599,8 +638,15 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 	}
 	if includeHistory {
 		recordEnd := sort.Search(len(records), func(i int) bool { return records[i].At.After(recordTo) })
-		history := rollingQuotaCapacity(r.Context(), recordGroups[selected], records[:recordEnd], rules, recordFrom, minTime(recordTo, now), lookback)
+		history := rollingQuotaCapacity(r.Context(), recordGroups[selected], costs.lookup(prior, records[:recordEnd], rules), recordFrom, minTime(recordTo, now), lookback)
 		data.CapacityHistory = &history
+	}
+	if len(costs.entries) > 0 && r.Context().Err() == nil {
+		idx.mu.Lock()
+		if idx.revision == revision {
+			idx.costs = costs
+		}
+		idx.mu.Unlock()
 	}
 	for i := range data.Series {
 		// Keep both ends of each plateau, without returning thousands of identical points.
@@ -619,10 +665,10 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 	return data
 }
 
-func quotaUsageBetween(records []*liveQuotaRecord, bucket string, from, to time.Time, rules liveQuotaRules) (float64, int, int, int, int, []liveQuotaModelCost) {
+func quotaUsageBetween(records []*liveQuotaRecord, bucket string, from, to time.Time, rules liveQuotaRules) quotaIntervalCost {
 	var credits float64
 	priced, unpriced, unknown, longCount := 0, 0, 0, 0
-	groups := map[string]*liveQuotaModelCost{}
+	groups := map[[2]string]*liveQuotaModelCost{}
 	start := sort.Search(len(records), func(i int) bool { return records[i].At.After(from) })
 	for _, record := range records[start:] {
 		if record.At.After(to) {
@@ -640,7 +686,7 @@ func quotaUsageBetween(records []*liveQuotaRecord, bucket string, from, to time.
 		if record.Bucket != bucket {
 			ok = false
 		}
-		key := u.Model + "/" + u.ServiceTier
+		key := [2]string{u.Model, u.ServiceTier}
 		group := groups[key]
 		if group == nil {
 			group = &liveQuotaModelCost{Model: u.Model, Tier: u.ServiceTier}
@@ -670,17 +716,12 @@ func quotaUsageBetween(records []*liveQuotaRecord, bucket string, from, to time.
 			group.Unpriced++
 		}
 	}
-	models := make([]liveQuotaModelCost, 0, len(groups))
+	result := quotaIntervalCost{credits: credits, priced: priced, unpriced: unpriced, unknown: unknown, long: longCount, models: make([]liveQuotaModelCost, 0, len(groups))}
 	for _, group := range groups {
-		models = append(models, *group)
+		result.models = append(result.models, *group)
+		result.fallbacks += group.TierFallbacks
 	}
-	sort.Slice(models, func(i, j int) bool {
-		if models[i].Credits == models[j].Credits {
-			return models[i].Model+models[i].Tier < models[j].Model+models[j].Tier
-		}
-		return models[i].Credits > models[j].Credits
-	})
-	return credits, priced, unpriced, unknown, longCount, models
+	return result
 }
 
 func forEachQuotaChange(points []liveQuotaPoint, from time.Time, visit func(anchor, point liveQuotaPoint, excluded bool)) (baselineReady bool, staleCount int) {
@@ -717,15 +758,16 @@ func quotaCalibrationCompatible(point, latest liveQuotaPoint) bool {
 		(point.PlanType == "" || latest.PlanType == "" || point.PlanType == latest.PlanType)
 }
 
-func estimateQuota(group *liveQuotaSeries, records []*liveQuotaRecord, rules liveQuotaRules, target liveQuotaTarget, from time.Time, pending int) (liveQuotaEstimate, []liveQuotaChange) {
+func estimateQuota(group *liveQuotaSeries, costBetween quotaCostLookup, rules liveQuotaRules, target liveQuotaTarget, from time.Time, pending int) (liveQuotaEstimate, []liveQuotaChange) {
 	e := liveQuotaEstimate{Status: "insufficient", Target: target, Notes: []string{}, Models: []liveQuotaModelCost{}}
 	changes := []liveQuotaChange{}
 	points := group.Points
 	latest := points[len(points)-1]
-	models := map[string]liveQuotaModelCost{}
+	models := map[[2]string]liveQuotaModelCost{}
 	calibrationRuns, lastCalibrationSegment := 0, -1
 	baselineReady, staleCount := forEachQuotaChange(points, from, func(anchor, point liveQuotaPoint, excluded bool) {
-		cost, priced, unpriced, unknown, longCount, breakdown := quotaUsageBetween(records, group.Bucket, anchor.At, point.At, rules)
+		sum := costBetween(anchor.At, point.At)
+		cost, priced, unpriced := sum.credits, sum.priced, sum.unpriced
 		delta := point.UsedPercent - anchor.UsedPercent
 		change := liveQuotaChange{At: point.At, FromPercent: anchor.UsedPercent, ToPercent: point.UsedPercent, DeltaPercent: delta, Credits: cost, Priced: priced, Unpriced: unpriced, Segment: point.Segment, Excluded: excluded}
 		if !excluded && cost > 0 {
@@ -743,11 +785,12 @@ func estimateQuota(group *liveQuotaSeries, records []*liveQuotaRecord, rules liv
 				e.Credits += cost
 				e.Priced += priced
 				e.Unpriced += unpriced
-				e.UnknownTier += unknown
-				e.LongContext += longCount
+				e.UnknownTier += sum.unknown
+				e.LongContext += sum.long
 				e.Intervals++
-				for _, model := range breakdown {
-					key := model.Model + "/" + model.Tier
+				e.TierFallbacks += sum.fallbacks
+				for _, model := range sum.models {
+					key := [2]string{model.Model, model.Tier}
 					total := models[key]
 					total.Model, total.Tier = model.Model, model.Tier
 					total.Responses += model.Responses
@@ -758,7 +801,6 @@ func estimateQuota(group *liveQuotaSeries, records []*liveQuotaRecord, rules liv
 					total.LongContext += model.LongContext
 					total.Unpriced += model.Unpriced
 					total.TierFallbacks += model.TierFallbacks
-					e.TierFallbacks += model.TierFallbacks
 					models[key] = total
 				}
 			}
