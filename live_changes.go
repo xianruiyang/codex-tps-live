@@ -164,7 +164,7 @@ func (m *liveMonitor) quotaRevisionLocked(now time.Time, pending, calcPending in
 	quota := liveChangeHash(m.changeEpoch, pending, calcPending, m.discovered.IsZero())
 	if m.quota != nil {
 		m.quota.advanceClock(now.Unix())
-		quota = liveChangeHash(quota, m.quota.revision, m.quota.clockRevision, len(m.quota.records), len(m.quota.waitingTier), m.quota.errorText)
+		quota = liveChangeHash(quota, m.quota.revision, m.quota.clockRevision, m.quota.records.count, len(m.quota.waitingTier), m.quota.errorText)
 	}
 	return quota
 }

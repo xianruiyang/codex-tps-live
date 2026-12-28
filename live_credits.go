@@ -103,7 +103,8 @@ func turnCredits(s *liveSession, turn *liveTurn, sessions map[string]*liveFile, 
 		// Older snapshots may still be encoding these pointers.
 		usage.add(prev.usage)
 	}
-	for _, response := range turn.Responses[start:] {
+	for i := start; i < len(turn.Responses); i++ {
+		response := turn.responseAt(i)
 		// Resolve the response's historical tier, including subagent inheritance,
 		// before pricing. Do not use a turn's latest model or speed for all rows.
 		fillResponseServiceTier(s, &response, sessions, rules.TierFallbacks)

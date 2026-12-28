@@ -302,7 +302,7 @@ func newQuotaTarget(r *http.Request, rules liveQuotaRules, asOf time.Time) liveQ
 
 func quotaPointer(n float64) *float64 { return &n }
 
-func quotaTargetMix(target liveQuotaTarget, records []*liveQuotaRecord, bucket string, rules liveQuotaRules, asOf time.Time, plan string) liveQuotaTarget {
+func quotaTargetMix(target liveQuotaTarget, records []*quotaCheckpoint, bucket string, rules liveQuotaRules, asOf time.Time, plan string) liveQuotaTarget {
 	// Choose the target's observed workload after ten responses. Until then,
 	// prefer whichever of Astra and Sol has more actual records in this range.
 	// A small sample remains visible as provisional; never invent a fixed mix.
@@ -330,14 +330,14 @@ func quotaTargetMix(target liveQuotaTarget, records []*liveQuotaRecord, bucket s
 	}
 	var targetUsage, astra, sol workload
 	for _, record := range records {
-		if record.Bucket != bucket || record.Usage == nil {
+		if record.Bucket != bucket || record.labels == nil {
 			continue
 		}
-		t := record.Usage.Tokens
+		t := record.tokens()
 		if t.Input < 0 || t.Output < 0 || t.Cached < 0 || t.Cached > t.Input || (t.Input == 0 && t.Output == 0) {
 			continue
 		}
-		model := record.Usage.Model
+		model := record.labels.model
 		if model != targetModel {
 			if r, ok := quotaRate(model); ok {
 				model = r.Model
@@ -416,7 +416,11 @@ func quotaWindowChanged(a, b liveQuotaPoint) bool {
 }
 
 func quotaShortRollback(points []liveQuotaPoint, index int, accepted liveQuotaPoint) bool {
-	current := points[index]
+	return quotaRollbackAt(len(points), func(i int) liveQuotaPoint { return points[i] }, index, accepted)
+}
+
+func quotaRollbackAt(count int, point func(int) liveQuotaPoint, index int, accepted liveQuotaPoint) bool {
+	current := point(index)
 	if current.UsedPercent >= accepted.UsedPercent {
 		return false
 	}
@@ -425,7 +429,7 @@ func quotaShortRollback(points []liveQuotaPoint, index int, accepted liveQuotaPo
 		// Preserve zero usage and reports near or after the scheduled reset,
 		// even when an old-window snapshot follows immediately.
 		const resetDrift = 5 * time.Minute
-		if index+1 >= len(points) || accepted.ResetsAt <= 0 || current.ResetsAt <= 0 ||
+		if index+1 >= count || accepted.ResetsAt <= 0 || current.ResetsAt <= 0 ||
 			current.UsedPercent <= 0 || !current.At.Before(time.Unix(accepted.ResetsAt, 0).Add(-resetDrift)) ||
 			!current.At.Before(time.Unix(current.ResetsAt, 0).Add(-resetDrift)) ||
 			math.Abs(float64(current.ResetsAt-accepted.ResetsAt)) > resetDrift.Seconds() ||
@@ -434,7 +438,7 @@ func quotaShortRollback(points []liveQuotaPoint, index int, accepted liveQuotaPo
 			current.At.Sub(accepted.At) > 2*time.Minute {
 			return false
 		}
-		next := points[index+1]
+		next := point(index + 1)
 		return next.At.Sub(current.At) <= 2*time.Minute &&
 			!quotaWindowChanged(accepted, next) && next.UsedPercent >= accepted.UsedPercent
 	}
@@ -444,7 +448,8 @@ func quotaShortRollback(points []liveQuotaPoint, index int, accepted liveQuotaPo
 	// Keep sparse recovery for bursts starting near the accepted report, but do
 	// not merge sustained lower usage or cross a quota window/continuity boundary.
 	nearAccepted := current.At.Sub(accepted.At) <= 2*time.Minute
-	for _, next := range points[index+1:] {
+	for i := index + 1; i < count; i++ {
+		next := point(i)
 		if next.At.Sub(accepted.At) > quotaContinuity || quotaWindowChanged(accepted, next) {
 			break
 		}
@@ -474,30 +479,41 @@ func quotaRecordRange(r *http.Request, from, to time.Time) (time.Time, time.Time
 // Build quota segments through a single as-of time. Later reports can confirm
 // a stale rollback, so a longer chart must not change an earlier estimate.
 func classifyQuotaPoints(points []liveQuotaPoint) {
-	if len(points) == 0 {
+	classifyQuotaRange(len(points), func(i int) liveQuotaPoint { return points[i] },
+		func(i int, p liveQuotaPoint) { points[i] = p })
+}
+
+// The persistent index and temporary historical prefixes use identical reset
+// and late-snapshot rules, without expanding the entire index into chart rows.
+func classifyQuotaRange(count int, point func(int) liveQuotaPoint, save func(int, liveQuotaPoint)) {
+	if count == 0 {
 		return
 	}
 	// The first point is either the start of history or an accepted checkpoint.
-	if points[0].Segment == 0 {
-		points[0].Segment = 1
+	accepted := point(0)
+	if accepted.Segment == 0 {
+		accepted.Segment = 1
+		save(0, accepted)
 	}
-	accepted := points[0]
-	for i := 1; i < len(points); i++ {
-		current := &points[i]
-		current.Segment, current.staleCount = accepted.Segment, points[i-1].staleCount
+	staleCount := accepted.staleCount
+	for i := 1; i < count; i++ {
+		current := point(i)
+		current.Segment = accepted.Segment
 		current.baselineReady = accepted.baselineReady
-		current.Stale = quotaShortRollback(points, i, accepted)
+		current.Stale = current.UsedPercent < accepted.UsedPercent && quotaRollbackAt(count, point, i, accepted)
 		if current.Stale {
-			current.staleCount++
-			continue
-		}
-		if current.UsedPercent < accepted.UsedPercent || quotaWindowChanged(accepted, *current) || current.At.Sub(accepted.At) > quotaContinuity {
+			staleCount++
+		} else if current.UsedPercent < accepted.UsedPercent || quotaWindowChanged(accepted, current) || current.At.Sub(accepted.At) > quotaContinuity {
 			current.Segment++
 			current.baselineReady = false
 		} else if current.UsedPercent > accepted.UsedPercent {
 			current.baselineReady = true
 		}
-		accepted = *current
+		current.staleCount = staleCount
+		save(i, current)
+		if !current.Stale {
+			accepted = current
+		}
 	}
 }
 
@@ -567,6 +583,7 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 		latestEnd = recordTo
 	}
 	seed, updates := m.quota.takeIndexChanges()
+	idx.lastView = now
 	m.mu.Unlock()
 	idx.update(seed, updates)
 	if r.Context().Err() != nil {
@@ -665,7 +682,7 @@ func (m *liveMonitor) quotaData(r *http.Request, from, to, recordFrom, recordTo 
 	return data
 }
 
-func quotaUsageBetween(records []*liveQuotaRecord, bucket string, from, to time.Time, rules liveQuotaRules) quotaIntervalCost {
+func quotaUsageBetween(records []*quotaCheckpoint, bucket string, from, to time.Time, rules liveQuotaRules) quotaIntervalCost {
 	var credits float64
 	priced, unpriced, unknown, longCount := 0, 0, 0, 0
 	groups := map[[2]string]*liveQuotaModelCost{}
@@ -674,10 +691,10 @@ func quotaUsageBetween(records []*liveQuotaRecord, bucket string, from, to time.
 		if record.At.After(to) {
 			break
 		}
-		if record.Usage == nil || (record.Bucket != bucket && record.Bucket != "unidentified") {
+		if record.labels == nil || (record.Bucket != bucket && record.Bucket != "unidentified") {
 			continue
 		}
-		u := *record.Usage
+		u := record.usage()
 		u.planType = record.PlanType
 		if u.ServiceTier == "ultrafast" {
 			u.ServiceTier, u.ServiceTierSource = effectiveServiceTier(u.Model, u.ServiceTier, u.ServiceTierSource, record.At, rules.TierFallbacks)

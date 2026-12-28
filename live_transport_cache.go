@@ -21,7 +21,8 @@ type liveTransportCache struct {
 	dir, prefix, name string
 	loaded            bool
 	nextLoad          time.Time
-	seen              map[string]bool
+	seen              map[liveTimingKey]bool
+	previous          map[liveTimingKey]bool
 }
 
 type liveTransportRecord struct {
@@ -33,8 +34,14 @@ type liveTransportRecord struct {
 	Kind    string    `json:"kind"`
 }
 
-func timingEventKey(e liveTimingEvent) string {
-	return fmt.Sprintf("%s|%d|%s|%s|%s", e.process, e.id, e.at.UTC().Format(time.RFC3339Nano), e.thread, e.kind)
+type liveTimingKey struct {
+	id                    int64
+	at                    time.Time
+	process, thread, kind string
+}
+
+func timingEventKey(e liveTimingEvent) liveTimingKey {
+	return liveTimingKey{e.id, e.at.UTC(), e.process, e.thread, e.kind}
 }
 
 func protocolObservation(kind string) bool {
@@ -53,7 +60,7 @@ func (c *liveTransportCache) sync(home string, events []liveTimingEvent) ([]live
 		c.dir = filepath.Join(base, "CodexTPSLive", "protocol")
 		c.prefix = "protocol-v1-" + hex.EncodeToString(digest[:8]) + "-"
 		c.name = c.prefix + time.Now().UTC().Format("20060102T150405.000000000") + fmt.Sprintf("-%d.jsonl", os.Getpid())
-		c.seen = map[string]bool{}
+		c.seen = map[liveTimingKey]bool{}
 	}
 	if !c.loaded && !time.Now().Before(c.nextLoad) {
 		retained, c.loaded, firstErr = c.load()
@@ -64,7 +71,7 @@ func (c *liveTransportCache) sync(home string, events []liveTimingEvent) ([]live
 			continue
 		}
 		key := timingEventKey(e)
-		if c.seen[key] {
+		if c.seen[key] || c.previous[key] {
 			continue
 		}
 		if err := c.append(e); err != nil {
@@ -135,7 +142,7 @@ func (c *liveTransportCache) load() ([]liveTimingEvent, bool, error) {
 			}
 			e := liveTimingEvent{id: record.ID, at: record.At, process: record.Process, thread: record.Thread, turn: record.Turn, kind: record.Kind, cached: true}
 			key := timingEventKey(e)
-			if !c.seen[key] {
+			if !c.seen[key] && !c.previous[key] {
 				result = append(result, e)
 				c.seen[key] = true
 			}
@@ -165,6 +172,9 @@ func (c *liveTransportCache) append(e liveTimingEvent) error {
 		if err := os.Rename(path, path+".previous"); err != nil {
 			return err
 		}
+		// Deduplication for the append log only needs its two generations.
+		// The timing index independently retains and merges older evidence.
+		c.previous, c.seen = c.seen, make(map[liveTimingKey]bool)
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {

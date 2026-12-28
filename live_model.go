@@ -163,20 +163,69 @@ type liveResponse struct {
 	TransportInferred    bool            `json:"transport_inferred"`
 	TransportNote        string          `json:"transport_note"`
 }
+
+// Store only facts from the rollout. Rates, inferred transport, credits and
+// TTFT estimates depend on current evidence and are built for readers.
+type recordedResponse struct {
+	Index                                             int
+	StartedAt, CompletedAt, FirstOutputAt, RecordedAt time.Time
+	Seconds                                           float64
+	Tokens                                            liveTokens
+	native                                            *liveFirstToken
+	model                                             *responseModel
+}
+
+type responseModel struct {
+	name, effort, tier, plan string
+}
+
+func (t *liveTurn) appendResponse(r liveResponse) {
+	model := responseModel{r.Model, r.Effort, r.ServiceTier, r.quotaPlanType}
+	var shared *responseModel
+	if n := len(t.Responses); n > 0 {
+		prior := &t.Responses[n-1]
+		if r.RecordedAt.Before(prior.RecordedAt) {
+			t.unorderedResponses = true
+		}
+		if *prior.model == model {
+			shared = prior.model
+		}
+	}
+	if shared == nil {
+		shared = new(responseModel)
+		*shared = model
+	}
+	t.Responses = append(t.Responses, recordedResponse{
+		Index: r.Index, StartedAt: r.StartedAt, CompletedAt: r.CompletedAt, FirstOutputAt: r.FirstOutputAt,
+		RecordedAt: r.RecordedAt, Seconds: r.Seconds, Tokens: r.Tokens, native: r.TTFT, model: shared,
+	})
+}
+
+func (t *liveTurn) responseAt(i int) liveResponse {
+	row := &t.Responses[i]
+	m := row.model
+	return liveResponse{
+		Index: row.Index, TurnIndex: i + 1, TurnID: t.ID, Model: m.name, Effort: m.effort, ServiceTier: m.tier,
+		ServiceTierSource: loggedServiceTierSource(m.tier), quotaPlanType: m.plan,
+		StartedAt: row.StartedAt, CompletedAt: row.CompletedAt, FirstOutputAt: row.FirstOutputAt,
+		RecordedAt: row.RecordedAt, Seconds: row.Seconds, Tokens: row.Tokens, TTFT: row.native,
+	}
+}
+
 type liveTurn struct {
-	ID                 string         `json:"id"`
-	Number             int            `json:"number"`
-	Title              string         `json:"title"`
-	Model              string         `json:"model"`
-	Effort             string         `json:"effort"`
-	ServiceTier        string         `json:"service_tier"`
-	ServiceTierSource  string         `json:"service_tier_source,omitempty"`
-	Status             string         `json:"status"`
-	StartedAt          time.Time      `json:"started_at"`
-	EndedAt            time.Time      `json:"ended_at"`
-	TimeToFirstTokenMS *int64         `json:"time_to_first_token_ms"`
-	Metrics            liveMetrics    `json:"metrics"`
-	Responses          []liveResponse `json:"-"`
+	ID                 string             `json:"id"`
+	Number             int                `json:"number"`
+	Title              string             `json:"title"`
+	Model              string             `json:"model"`
+	Effort             string             `json:"effort"`
+	ServiceTier        string             `json:"service_tier"`
+	ServiceTierSource  string             `json:"service_tier_source,omitempty"`
+	Status             string             `json:"status"`
+	StartedAt          time.Time          `json:"started_at"`
+	EndedAt            time.Time          `json:"ended_at"`
+	TimeToFirstTokenMS *int64             `json:"time_to_first_token_ms"`
+	Metrics            liveMetrics        `json:"metrics"`
+	Responses          []recordedResponse `json:"-"`
 	lastEvidence       time.Time
 	trendID            uint64
 	unorderedResponses bool
@@ -273,7 +322,7 @@ func (s *liveSession) turn(id string, at time.Time) *liveTurn {
 		s.current = t
 		return t
 	}
-	t := &liveTurn{ID: id, Number: len(s.Turns) + 1, Title: "等待用户轮次信息", StartedAt: at, Status: "active", Responses: []liveResponse{}}
+	t := &liveTurn{ID: id, Number: len(s.Turns) + 1, Title: "等待用户轮次信息", StartedAt: at, Status: "active"}
 	if id == "unattributed" {
 		t.Title = "缺少轮次标识的用量"
 		t.Status = "unknown"
@@ -597,24 +646,16 @@ func (s *liveSession) consumeUsage(p map[string]any, at time.Time) {
 	if s.sawStart && s.start != nil && s.generatedEnd != nil {
 		elapsed := s.generatedEnd.Sub(*s.start).Seconds()
 		if elapsed > 0 {
-			// Preserve upstream's effective output TPS semantics through ResponseSample.
-			sample := ResponseSample{ElapsedSeconds: elapsed, OutputTokens: usage.Output, ReasoningOutputTokens: usage.Reasoning, VisibleOutputTokens: usage.Visible}
 			r.Seconds = elapsed
-			output, visible, reasoning := sample.EffectiveTPS(), sample.VisibleTPS(), sample.ReasoningTPS()
-			r.TPS = liveRates{Output: &output, Visible: &visible, Reasoning: &reasoning, Perceived: &output}
 		}
 	}
 	if r.Seconds == 0 {
-		r.TimingNote = "缺少可靠响应边界；保留 token，TPS 不可用"
 		s.warn("存在无法计时的响应；TPS 仅计算有可靠时间边界的响应")
 	}
 	if usage.Reasoning > usage.Output || usage.Cached > usage.Input {
 		s.warn("部分日志的 token 分项超过所属总项，请核对原始记录")
 	}
-	if n := len(t.Responses); n > 0 && r.RecordedAt.Before(t.Responses[n-1].RecordedAt) {
-		t.unorderedResponses = true
-	}
-	t.Responses = append(t.Responses, r)
+	t.appendResponse(r)
 	s.trendRevision++
 	t.lastEvidence = maxTime(t.lastEvidence, maxTime(at, r.CompletedAt))
 	t.Metrics.add(r)

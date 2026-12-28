@@ -161,10 +161,11 @@ func (r *liveTimingReader) read(now, since time.Time) ([]liveTimingEvent, error)
 			newest = event.id
 		}
 		event.at = time.Unix(seconds, nanos)
+		// Regexp submatches alias body. Keep the IDs, not the full log line.
 		if event.thread == "" {
-			event.thread = timingField(timingThread, body)
+			event.thread = strings.Clone(timingField(timingThread, body))
 		}
-		event.turn = timingField(timingTurn, body)
+		event.turn = strings.Clone(timingField(timingTurn, body))
 		requestTags := target == "feedback_tags" || target == "codex_api::sse::responses"
 		wsRequest, httpRequest := requestTags && timingWSRequest.MatchString(body), requestTags && timingHTTPRequest.MatchString(body)
 		switch {
@@ -226,7 +227,6 @@ type liveTimingIndex struct {
 	threadRevisions   map[string]uint64
 	threadCorrections map[string]uint64
 	fallbackThreads   map[string]bool
-	events            map[string]liveTimingEvent
 	threads           map[string][]liveTimingEvent
 	headers           map[string][]liveTimingEvent
 	pending           bool
@@ -237,9 +237,6 @@ func (x *liveTimingIndex) add(events []liveTimingEvent) {
 	if len(events) == 0 {
 		return
 	}
-	if x.events == nil {
-		x.events = map[string]liveTimingEvent{}
-	}
 	if x.threads == nil {
 		x.threads = map[string][]liveTimingEvent{}
 		x.headers = map[string][]liveTimingEvent{}
@@ -247,57 +244,73 @@ func (x *liveTimingIndex) add(events []liveTimingEvent) {
 		x.threadCorrections = map[string]uint64{}
 		x.fallbackThreads = map[string]bool{}
 	}
-	dirtyThreads, dirtyHeaders := map[string]bool{}, map[string]bool{}
-	// A retained event and its native copy share their sort key. Update
-	// in place instead of reformatting every earlier event in the thread.
-	replace := func(group []liveTimingEvent, e liveTimingEvent, unordered bool) bool {
-		start := 0
-		if !unordered {
-			start = sort.Search(len(group), func(i int) bool { return !group[i].at.Before(e.at) })
-		}
-		for i := start; i < len(group); i++ {
-			old := &group[i]
-			if !unordered && old.at.After(e.at) {
-				break
-			}
-			if old.id == e.id && old.process == e.process && old.kind == e.kind && old.thread == e.thread && old.at.Equal(e.at) {
-				*old = e
-				return true
-			}
-		}
-		return false
-	}
-	appendEvent := func(group []liveTimingEvent, event liveTimingEvent) ([]liveTimingEvent, bool) {
-		unordered := false
-		if len(group) > 0 {
-			last := group[len(group)-1]
-			unordered = last.at.After(event.at) || (last.at.Equal(event.at) && last.id > event.id)
-		}
-		return append(group, event), unordered
-	}
+
+	// Search the existing ordered slices directly. Only out-of-order appends
+	// need a temporary lookup until this batch is sorted, not a second
+	// permanent copy of every event and a formatted key for its lifetime.
+	dirtyThreads, dirtyHeaders := map[string]int{}, map[string]int{}
+	pending := map[liveTimingKey]int{}
 	for _, e := range events {
-		if e.kind == "" {
+		if e.kind == "" || (e.thread == "" && e.kind != "headers") {
 			continue
 		}
 		e.diagnostic = nil
+		groups, dirty, id := x.threads, dirtyThreads, e.thread
+		if e.thread == "" {
+			groups, dirty, id = x.headers, dirtyHeaders, e.process
+		}
+		group := groups[id]
+		// Native observations repeat the same UUIDs in nearly every row.
+		if len(group) != 0 {
+			last := &group[len(group)-1]
+			e.thread = last.thread
+			if e.process == last.process {
+				e.process = last.process
+			}
+			if e.turn == last.turn {
+				e.turn = last.turn
+			}
+		}
+		n, unordered := dirty[id]
+		if !unordered {
+			n = len(group)
+		}
 		key := timingEventKey(e)
-		replaced := false
-		if old, exists := x.events[key]; exists {
-			// Re-reading the retained cache is not new evidence. Prefer a native
-			// observation already seen in this process over its retained copy.
+		pos, found := pending[key]
+		if !found && n > 0 && !e.at.After(group[n-1].at) {
+			pos = sort.Search(n, func(i int) bool { return !group[i].at.Before(e.at) })
+			for ; pos < n && group[pos].at.Equal(e.at); pos++ {
+				if timingEventKey(group[pos]) == key {
+					found = true
+					break
+				}
+			}
+		}
+		if found {
+			old := group[pos]
+			// A retained observation cannot supersede native evidence.
 			if old == e || (!old.cached && e.cached) {
 				continue
 			}
-			if old.thread != "" {
-				replaced = replace(x.threads[old.thread], e, dirtyThreads[old.thread])
-				x.threadCorrections[old.thread]++
-			}
-			if old.kind == "headers" && old.thread == "" {
-				replaced = replace(x.headers[old.process], e, dirtyHeaders[old.process])
+			group[pos] = e
+			if e.thread == "" {
 				x.orphanCorrections++
+			} else {
+				x.threadCorrections[e.thread]++
 			}
+		} else {
+			if !unordered && n > 0 {
+				last := group[n-1]
+				unordered = last.at.After(e.at) || (last.at.Equal(e.at) && last.id > e.id)
+				if unordered {
+					dirty[id] = n
+				}
+			}
+			if unordered {
+				pending[key] = len(group)
+			}
+			groups[id] = append(group, e)
 		}
-		x.events[key] = e
 		x.revision++
 		if e.thread != "" {
 			x.threadRevisions[e.thread] = x.revision
@@ -305,25 +318,9 @@ func (x *liveTimingIndex) add(events []liveTimingEvent) {
 				x.fallbackThreads[e.thread] = true
 			}
 		}
-		if replaced {
-			continue
-		}
-		if e.thread != "" {
-			var unordered bool
-			x.threads[e.thread], unordered = appendEvent(x.threads[e.thread], e)
-			dirtyThreads[e.thread] = dirtyThreads[e.thread] || unordered
-		}
-		if e.kind == "headers" && e.thread == "" {
-			var unordered bool
-			x.headers[e.process], unordered = appendEvent(x.headers[e.process], e)
-			dirtyHeaders[e.process] = dirtyHeaders[e.process] || unordered
-		}
 	}
-	for index, dirty := range []map[string]bool{dirtyThreads, dirtyHeaders} {
-		for key, unordered := range dirty {
-			if !unordered {
-				continue
-			}
+	for index, dirty := range []map[string]int{dirtyThreads, dirtyHeaders} {
+		for key := range dirty {
 			group := x.threads[key]
 			if index == 1 {
 				group = x.headers[key]
@@ -349,7 +346,13 @@ func timingRange(events []liveTimingEvent, start, end time.Time) []liveTimingEve
 
 func (m *liveMonitor) enrichTiming(s *liveSession, turn *liveTurn, r *liveResponse) {
 	m.fillTransport(s, turn, r)
-	r.TPS.Perceived = r.TPS.Output
+	if r.Seconds > 0 {
+		sample := ResponseSample{ElapsedSeconds: r.Seconds, OutputTokens: r.Tokens.Output, ReasoningOutputTokens: r.Tokens.Reasoning, VisibleOutputTokens: r.Tokens.Visible}
+		output, visible, reasoning := sample.EffectiveTPS(), sample.VisibleTPS(), sample.ReasoningTPS()
+		r.TPS = liveRates{Output: &output, Visible: &visible, Reasoning: &reasoning, Perceived: &output}
+	} else {
+		r.TimingNote = "缺少可靠响应边界；保留 token，TPS 不可用"
+	}
 	if r.TTFT != nil && !r.TTFT.Estimated && r.applyFirstToken() {
 		return
 	}
@@ -551,8 +554,8 @@ func (m *liveMonitor) timedTurn(s *liveSession, turn *liveTurn) liveMetrics {
 			return metrics
 		}
 	}
-	for _, recorded := range turn.Responses[start:] {
-		r := recorded
+	for i := start; i < len(turn.Responses); i++ {
+		r := turn.responseAt(i)
 		m.enrichTiming(s, turn, &r)
 		consensus = consensus || usesTurnConsensus(&r)
 		metrics.add(r)

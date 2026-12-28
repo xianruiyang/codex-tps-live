@@ -273,7 +273,7 @@ func (m *liveMonitor) trendData(from, to time.Time, view string, updates bool, c
 					continue
 				}
 				inRange, seen = true, true
-				r := recorded
+				r := turn.responseAt(i)
 				m.enrichTiming(s, turn, &r)
 				if r.Seconds <= 0 || r.TPS.Output == nil || r.TPS.Visible == nil || !validLiveTrendRate(*r.TPS.Output) || !validLiveTrendRate(*r.TPS.Visible) {
 					data.Untimed++

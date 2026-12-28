@@ -48,6 +48,88 @@ type liveQuotaUsage struct {
 	planType          string
 }
 
+// The JSONL row also carries transient replay fields. Keep only immutable
+// checkpoint data in memory and share the repeated plan and model metadata.
+type quotaCheckpoint struct {
+	At time.Time
+	*quotaSnapshot
+	labels *quotaUsageLabels
+	digest [16]byte
+	counts [6]uint32
+	extra  *quotaExtra
+}
+
+// Unusual IDs and signed or large counters are kept verbatim. The on-disk
+// schema and the arithmetic always use the full original values.
+type quotaExtra struct {
+	legacy string
+	tokens liveTokens
+}
+
+func (c *quotaCheckpoint) tokens() liveTokens {
+	if c.extra != nil {
+		return c.extra.tokens
+	}
+	n := c.counts
+	return liveTokens{Input: int64(n[0]), Cached: int64(n[1]), CacheWrite: int64(n[2]), Output: int64(n[3]), Reasoning: int64(n[4]), Visible: int64(n[5])}
+}
+
+type quotaSnapshot struct {
+	Bucket, LimitName, PlanType string
+	Primary, Secondary          *liveQuotaWindow
+	Balance                     *float64
+}
+
+type quotaUsageLabels struct {
+	model, effort, tier, source string
+}
+
+func (h *liveQuotaHistory) checkpoint(r *liveQuotaRecord) *quotaCheckpoint {
+	s := h.lastSnapshots[r.Bucket]
+	if s == nil || s.PlanType != r.PlanType || s.LimitName != r.LimitName ||
+		!equalQuotaValue(s.Primary, r.Primary) || !equalQuotaValue(s.Secondary, r.Secondary) ||
+		!equalQuotaValue(s.Balance, r.Balance) {
+		s = &quotaSnapshot{r.Bucket, r.LimitName, r.PlanType, r.Primary, r.Secondary, r.Balance}
+		h.lastSnapshots[r.Bucket] = s
+	}
+	k := parseQuotaKey(r.ID)
+	c := &quotaCheckpoint{digest: k.digest, At: r.At, quotaSnapshot: s}
+	if k.legacy != "" {
+		c.extra = &quotaExtra{legacy: k.legacy}
+	}
+	if u := r.Usage; u != nil {
+		key := quotaUsageLabels{u.Model, u.Effort, u.ServiceTier, u.ServiceTierSource}
+		labels := h.labels[key]
+		if labels == nil {
+			labels = new(quotaUsageLabels)
+			*labels = key
+			h.labels[key] = labels
+		}
+		c.labels = labels
+		t := u.Tokens
+		c.counts = [6]uint32{uint32(t.Input), uint32(t.Cached), uint32(t.CacheWrite), uint32(t.Output), uint32(t.Reasoning), uint32(t.Visible)}
+		if c.tokens() != t {
+			c.extra = &quotaExtra{legacy: k.legacy, tokens: t}
+		}
+	}
+	return c
+}
+
+func (c *quotaCheckpoint) usage() liveQuotaUsage {
+	l := c.labels
+	return liveQuotaUsage{Model: l.model, Effort: l.effort, ServiceTier: l.tier, ServiceTierSource: l.source, Tokens: c.tokens()}
+}
+
+func (c *quotaCheckpoint) record() liveQuotaRecord {
+	r := liveQuotaRecord{ID: c.id(), At: c.At, Bucket: c.Bucket, LimitName: c.LimitName,
+		PlanType: c.PlanType, Primary: c.Primary, Secondary: c.Secondary, Balance: c.Balance}
+	if c.labels != nil {
+		u := c.usage()
+		r.Usage = &u
+	}
+	return r
+}
+
 func quotaUsageFrom(r *liveResponse) *liveQuotaUsage {
 	u := &liveQuotaUsage{Model: r.Model, Effort: r.Effort, ServiceTier: r.ServiceTier, Tokens: r.Tokens}
 	if r.ServiceTier == "ultrafast" {
@@ -63,8 +145,10 @@ type liveQuotaHistory struct {
 	resetReady    bool
 	path          string
 	errorText     string
-	records       map[string]*liveQuotaRecord
-	indexChanges  map[string]*liveQuotaRecord
+	records       quotaTable
+	indexChanges  map[quotaKey]*quotaCheckpoint
+	lastSnapshots map[string]*quotaSnapshot
+	labels        map[quotaUsageLabels]*quotaUsageLabels
 	dirty         map[string]liveQuotaRecord
 	flushedAt     time.Time
 	waitingTier   map[string]liveQuotaTierWait
@@ -114,7 +198,7 @@ func (s *liveSession) captureQuota(p map[string]any, at time.Time, previous int)
 		}
 	}
 	if s.Metrics.Responses > previous && s.current != nil && len(s.current.Responses) > 0 {
-		r := s.current.Responses[len(s.current.Responses)-1]
+		r := s.current.responseAt(len(s.current.Responses) - 1)
 		record.response = &r
 		record.Usage = quotaUsageFrom(&r)
 	}
@@ -140,7 +224,10 @@ func (s *liveSession) captureQuota(p map[string]any, at time.Time, previous int)
 }
 
 func openLiveQuotaHistory(home, dataDir, profile string) *liveQuotaHistory {
-	h := &liveQuotaHistory{records: map[string]*liveQuotaRecord{}, dirty: map[string]liveQuotaRecord{}, waitingTier: map[string]liveQuotaTierWait{}}
+	h := &liveQuotaHistory{
+		dirty: map[string]liveQuotaRecord{}, waitingTier: map[string]liveQuotaTierWait{},
+		lastSnapshots: map[string]*quotaSnapshot{}, labels: map[quotaUsageLabels]*quotaUsageLabels{},
+	}
 	if dataDir == "" {
 		base, err := os.UserCacheDir()
 		if err != nil {
@@ -177,49 +264,17 @@ func openLiveQuotaHistory(home, dataDir, profile string) *liveQuotaHistory {
 	loadedAt := time.Now().Unix()
 	h.resetReady = true
 	reader := bufio.NewReaderSize(f, 128*1024)
-	// Snapshots usually repeat the same windows and balance for many
-	// consecutive requests. Their values are immutable after publication.
-	var previous *liveQuotaRecord
-	var lastUsage *liveQuotaUsage
 	remember := func(record *liveQuotaRecord) {
-		if previous != nil && previous.Bucket == record.Bucket {
-			record.Bucket = previous.Bucket
-			if previous.LimitName == record.LimitName {
-				record.LimitName = previous.LimitName
-			}
-			if previous.PlanType == record.PlanType {
-				record.PlanType = previous.PlanType
-			}
-			if equalQuotaValue(previous.Primary, record.Primary) {
-				record.Primary = previous.Primary
-			}
-			if equalQuotaValue(previous.Secondary, record.Secondary) {
-				record.Secondary = previous.Secondary
-			}
-			if equalQuotaValue(previous.Balance, record.Balance) {
-				record.Balance = previous.Balance
-			}
-		}
-		if usage := record.Usage; usage != nil {
-			if lastUsage != nil {
-				if usage.Model == lastUsage.Model {
-					usage.Model = lastUsage.Model
-				}
-				if usage.Effort == lastUsage.Effort {
-					usage.Effort = lastUsage.Effort
-				}
-				if usage.ServiceTier == lastUsage.ServiceTier {
-					usage.ServiceTier = lastUsage.ServiceTier
-				}
-			}
-			lastUsage = usage
-		}
-		previous = record
-		h.records[record.ID] = record
-		h.observeReset(*record, loadedAt)
+		c := h.checkpoint(record)
+		h.records.put(c)
+		h.observeReset(c, loadedAt)
 	}
 	var offset int64
+	var record liveQuotaRecord
 	for {
+		// The decoder may reuse non-nil pointers. Never let it overwrite
+		// a window or balance shared by an earlier checkpoint.
+		record = liveQuotaRecord{}
 		line, readErr := reader.ReadSlice('\n')
 		if readErr == bufio.ErrBufferFull {
 			// Preserve support for oversized legacy records and truncated tails.
@@ -230,7 +285,6 @@ func openLiveQuotaHistory(home, dataDir, profile string) *liveQuotaHistory {
 		}
 		if readErr == io.EOF {
 			if len(line) > 0 {
-				var record liveQuotaRecord
 				if err := json.Unmarshal(line, &record); err == nil && record.ID != "" && !record.At.IsZero() {
 					remember(&record)
 					if _, err := f.Write([]byte{'\n'}); err != nil {
@@ -251,7 +305,6 @@ func openLiveQuotaHistory(home, dataDir, profile string) *liveQuotaHistory {
 			break
 		}
 		offset += int64(len(line))
-		var record liveQuotaRecord
 		if err := json.Unmarshal(line, &record); err != nil || record.ID == "" || record.At.IsZero() {
 			h.errorText = "额度历史包含无法解析的记录，已保留原文件；其余记录继续加载"
 			continue
@@ -262,15 +315,13 @@ func openLiveQuotaHistory(home, dataDir, profile string) *liveQuotaHistory {
 }
 
 func (h *liveQuotaHistory) existingRecordID(record liveQuotaRecord) string {
-	if _, exists := h.records[record.ID]; exists {
+	if record.legacyID == "" || h.records.get(record.ID) != nil {
 		return record.ID
 	}
-	if record.legacyID != "" {
-		if _, exists := h.records[record.legacyID]; exists {
-			// The key is opaque: reuse the old saved record rather than adding
-			// the same consumption under the corrected conversation identity.
-			return record.legacyID
-		}
+	if h.records.get(record.legacyID) != nil {
+		// The key is opaque: reuse the old saved record rather than adding
+		// the same consumption under the corrected conversation identity.
+		return record.legacyID
 	}
 	return record.ID
 }
@@ -283,7 +334,8 @@ func (h *liveQuotaHistory) put(record liveQuotaRecord) {
 	// These fields are only for matching and pricing the incoming checkpoint.
 	// Do not pin a second copy of every response in the permanent history.
 	record.response, record.legacyID = nil, ""
-	if old, ok := h.records[record.ID]; ok {
+	if saved := h.records.get(record.ID); saved != nil {
+		old := saved.record()
 		// Later backfill can have a better checkpoint baseline or inherited tier.
 		// A quota-only replay must never erase already recorded usage.
 		if record.Usage == nil {
@@ -303,18 +355,19 @@ func (h *liveQuotaHistory) put(record liveQuotaRecord) {
 		}
 	}
 	// Published records are immutable. Readers may retain them outside m.mu.
-	h.records[record.ID] = &record
+	c := h.checkpoint(&record)
+	h.records.put(c)
 	if h.indexChanges != nil {
-		h.indexChanges[record.ID] = &record
+		h.indexChanges[c.key()] = c
 	}
 	h.dirty[record.ID] = record
 	h.revision++
 	if h.resetReady {
-		h.observeReset(record, time.Now().Unix())
+		h.observeReset(c, time.Now().Unix())
 	}
 }
 
-func (h *liveQuotaHistory) observeReset(record liveQuotaRecord, now int64) {
+func (h *liveQuotaHistory) observeReset(record *quotaCheckpoint, now int64) {
 	for _, window := range []*liveQuotaWindow{record.Primary, record.Secondary} {
 		if window != nil && window.ResetsAt > now && (h.nextReset == 0 || window.ResetsAt < h.nextReset) {
 			h.nextReset = window.ResetsAt
@@ -330,9 +383,9 @@ func (h *liveQuotaHistory) advanceClock(now int64) {
 		h.clockRevision++
 	}
 	h.nextReset = 0
-	for _, record := range h.records {
-		h.observeReset(*record, now)
-	}
+	h.records.each(func(record *quotaCheckpoint) {
+		h.observeReset(record, now)
+	})
 	h.resetReady = true
 }
 
@@ -438,7 +491,7 @@ func (m *liveMonitor) collectQuota(files []*liveFile) {
 				}
 				continue
 			}
-			record := *m.quota.records[id]
+			record := m.quota.records.get(id).record()
 			if record.Usage != nil && record.Usage.ServiceTierSource != "logged" {
 				copy := *record.Usage
 				copy.ServiceTier = tier

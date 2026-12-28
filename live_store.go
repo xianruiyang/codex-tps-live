@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -64,13 +65,36 @@ func (f *liveFile) setLocation(path string, archived bool) {
 // the file, so neither a huge tool result nor an incomplete write pins a
 // growing buffer to each session.
 type liveReadBuffers struct {
-	block []byte
-	split []byte
+	block         []byte
+	split         []byte
+	lastLargeRead time.Time
+}
+
+const liveSmallBuffer = 1 << 20
+
+// Replay can need an 8 MiB block and a 16 MiB split line. Stop holding
+// those allocations once the poller has returned to small tail reads.
+func (b *liveReadBuffers) releaseIdle(now time.Time) bool {
+	if b.lastLargeRead.IsZero() || now.Sub(b.lastLargeRead) < 15*time.Second {
+		return false
+	}
+	large := cap(b.block)+cap(b.split) >= liveReadBudget
+	if cap(b.block) > liveSmallBuffer {
+		b.block = nil
+	}
+	if cap(b.split) > liveSmallBuffer {
+		b.split = nil
+	}
+	b.lastLargeRead = time.Time{}
+	return large
 }
 
 func (b *liveReadBuffers) chunk(n int64) []byte {
+	if n > liveSmallBuffer {
+		b.lastLargeRead = time.Now()
+	}
 	if int64(cap(b.block)) < n {
-		size := 1 << 20
+		size := liveSmallBuffer
 		if n > int64(size) {
 			size = liveReadBudget
 		}
@@ -88,6 +112,9 @@ func (b *liveReadBuffers) lineAt(file *os.File, block []byte, base, start, end i
 		return block[start-base : end-base], nil
 	}
 	n := end - start
+	if n > liveSmallBuffer {
+		b.lastLargeRead = time.Now()
+	}
 	if int64(cap(b.split)) < n {
 		b.split = make([]byte, min(int64(liveMaxLine), max(n, 64<<10, int64(cap(b.split)*2))))
 	}
@@ -229,6 +256,7 @@ type liveMonitor struct {
 	interval             time.Duration
 	files                map[string]*liveFile
 	readBuffers          liveReadBuffers
+	lastReclaim          time.Time
 	errors               []string
 	updated              time.Time
 	discovered           time.Time
@@ -439,12 +467,14 @@ func (m *liveMonitor) runPoller(ctx context.Context) {
 func (m *liveMonitor) poll() []*liveFile {
 	m.mu.Lock()
 	now := time.Now()
+	reclaim := m.readBuffers.releaseIdle(now)
 	m.errors = []string{}
 	if m.timingError != "" {
 		m.addError(m.timingError)
 	}
 	m.refreshSessionNames()
 	m.updateTrendScope(now)
+	reclaim = m.releaseQuotaIndex(now) || reclaim
 	if m.discovered.IsZero() || now.Sub(m.discovered) >= 5*time.Second {
 		m.discover(now)
 	}
@@ -481,6 +511,13 @@ func (m *liveMonitor) poll() []*liveFile {
 	m.mu.Unlock()
 	m.pollTiming(time.Now())
 	m.pollCapture(time.Now())
+	// Idle polling may allocate too little for Go to promptly return the
+	// post-replay high-water mark. Only reclaim after a large release, outside
+	// the monitor locks and off the backfill path. No periodic forced GC.
+	if reclaim && len(queue) == 0 && m.readBuffers.lastLargeRead.IsZero() && now.Sub(m.lastReclaim) >= 2*time.Minute {
+		m.lastReclaim = now
+		debug.FreeOSMemory()
+	}
 	return queue
 }
 
@@ -549,7 +586,7 @@ func sessionView(f *liveFile, now time.Time, window int) liveSessionView {
 	for _, turn := range s.Turns[start:] {
 		metrics.merge(turn.Metrics)
 		for ri := len(turn.Responses) - 1; ri >= 0; ri-- {
-			r := turn.Responses[ri]
+			r := turn.responseAt(ri)
 			if latest == nil || r.RecordedAt.After(latest.RecordedAt) {
 				latest = &r
 			}
@@ -677,7 +714,7 @@ func (m *liveMonitor) detail(id string, offset, limit, window int, policies ...l
 		copy.Metrics = m.timedTurn(s, s.Turns[i])
 		if copy.ServiceTierSource == "" {
 			if count := len(copy.Responses); count > 0 {
-				response := copy.Responses[count-1]
+				response := copy.responseAt(count - 1)
 				fillResponseServiceTier(s, &response, sessions, rules.TierFallbacks)
 				copy.ServiceTier, copy.ServiceTierSource = response.ServiceTier, response.ServiceTierSource
 			} else {
@@ -692,7 +729,7 @@ func (m *liveMonitor) detail(id string, offset, limit, window int, policies ...l
 		}
 		var first *liveFirstToken
 		if len(copy.Responses) > 0 {
-			response := copy.Responses[0]
+			response := copy.responseAt(0)
 			m.enrichTiming(s, s.Turns[i], &response)
 			first = response.TTFT
 		}
@@ -726,9 +763,10 @@ func (m *liveMonitor) responsePage(id, turnID string, end, limit int, policies .
 	if limit > 0 {
 		start = max(0, end-limit)
 	}
-	rows := append([]liveResponse{}, t.Responses[start:end]...)
+	rows := make([]liveResponse, end-start)
 	rules := m.withTierFallbacks(creditRules(policies))
 	for i := range rows {
+		rows[i] = t.responseAt(start + i)
 		m.enrichTiming(f.session, t, &rows[i])
 		fillResponseServiceTier(f.session, &rows[i], sessions, rules.TierFallbacks)
 		priceResponse(&rows[i], rules)
@@ -745,8 +783,8 @@ func (m *liveMonitor) allResponses(id string, window int) ([]liveResponse, bool)
 	f.requestWindow(window)
 	result := []liveResponse{}
 	for _, t := range f.session.Turns[windowStart(f.session, window):] {
-		for _, recorded := range t.Responses {
-			r := recorded
+		for i := range t.Responses {
+			r := t.responseAt(i)
 			m.enrichTiming(f.session, t, &r)
 			result = append(result, r)
 		}
