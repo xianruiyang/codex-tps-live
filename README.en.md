@@ -1,10 +1,26 @@
 # Codex TPS Live
 
-[简体中文](README.md) | [English](README.en.md)
+[简体中文](README.md) | [English](README.en.md) · [Download for Windows x64](https://github.com/xianruiyang/codex-tps-live/releases/latest/download/codex-tps-live-windows-amd64.zip)
 
 A local Windows dashboard for Codex usage and speed. It reads local logs to show tokens, cache usage, and TPS by conversation, turn, and model response, with speed trends, quota history, capacity estimates, Codex traffic records, and optional Clash Verge node connectivity tests.
 
 Based on [adenta/codex-tps](https://github.com/adenta/codex-tps) v0.2.0 (`be54961`), preserving its MIT copyright notice and offline command. See the [offline CLI guide](docs/offline-cli.en.md) for that command.
+
+## Dashboard preview
+
+**Speed trends** · Compare visible TPS across models and speed settings over 24 hours. All screenshots show the Chinese interface with simulated data. Click to enlarge.
+
+[![Visible TPS over 24 hours by model and speed setting. Lines show time-weighted throughput in 10-minute windows and dots show individual responses.][tps-preview]][tps-preview]
+
+<table>
+  <tr><th width="50%">Conversations and turns</th><th width="50%">Quota and time to depletion</th></tr>
+  <tr>
+    <td><a href="https://raw.githubusercontent.com/xianruiyang/codex-tps-live/main/docs/screenshots/conversations.png"><img src="https://raw.githubusercontent.com/xianruiyang/codex-tps-live/main/docs/screenshots/conversations.png" alt="Conversations and subagents with input, cache hits, output, TPS, and estimated credits for the last 10 turns"></a></td>
+    <td><a href="https://raw.githubusercontent.com/xianruiyang/codex-tps-live/main/docs/screenshots/quota.png"><img src="https://raw.githubusercontent.com/xianruiyang/codex-tps-live/main/docs/screenshots/quota.png" alt="The selected six hours of quota history determine the projected depletion time."></a></td>
+  </tr>
+</table>
+
+[tps-preview]: https://raw.githubusercontent.com/xianruiyang/codex-tps-live/main/docs/screenshots/trends.png
 
 ## Run the portable version
 

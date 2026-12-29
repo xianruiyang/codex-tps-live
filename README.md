@@ -1,10 +1,26 @@
 # Codex TPS Live
 
-[简体中文](README.md) | [English](README.en.md)
+[简体中文](README.md) | [English](README.en.md) · [下载 Windows x64 便携版](https://github.com/xianruiyang/codex-tps-live/releases/latest/download/codex-tps-live-windows-amd64.zip)
 
 Windows 本地 Codex 用量与速度监控工具，以只读方式分析本机日志，按对话、轮次和模型响应展示 token、缓存、TPS，并提供速度趋势、额度曲线与容量估算、Codex 流量记录，以及可选的 Clash Verge 节点测速。
 
 基于 [adenta/codex-tps](https://github.com/adenta/codex-tps) v0.2.0（`be54961`），保留上游 MIT 版权声明和离线命令。离线 CLI 的说明见 [docs/offline-cli.md](docs/offline-cli.md)。
+
+## 界面预览
+
+**速度趋势** · 对比不同模型和档位的 24 小时可见 TPS。所有截图均使用模拟数据，点击可放大。
+
+[![按模型和档位对比 24 小时内的可见 TPS，曲线为 10 分钟加权平均，散点为单次响应][tps-preview]][tps-preview]
+
+<table>
+  <tr><th width="50%">对话与轮次明细</th><th width="50%">额度趋势与耗尽预测</th></tr>
+  <tr>
+    <td><a href="https://raw.githubusercontent.com/xianruiyang/codex-tps-live/main/docs/screenshots/conversations.png"><img src="https://raw.githubusercontent.com/xianruiyang/codex-tps-live/main/docs/screenshots/conversations.png" alt="主对话与子代理列表，以及最近 10 轮的输入、缓存命中、输出、TPS 和预计积分"></a></td>
+    <td><a href="https://raw.githubusercontent.com/xianruiyang/codex-tps-live/main/docs/screenshots/quota.png"><img src="https://raw.githubusercontent.com/xianruiyang/codex-tps-live/main/docs/screenshots/quota.png" alt="在额度曲线上选取最近 6 小时，按平均消耗速度估算耗尽时间"></a></td>
+  </tr>
+</table>
+
+[tps-preview]: https://raw.githubusercontent.com/xianruiyang/codex-tps-live/main/docs/screenshots/trends.png
 
 ## 便携版运行
 
